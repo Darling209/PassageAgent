@@ -644,7 +644,7 @@ func (o *ChapterOrchestrator) buildMethodUsageGuide(enabledMethods []string) str
 		case common.ImageMethodPexels:
 			guide.WriteString("- PEXELS: 提供英文搜索关键词(keywords)，要准确、具体。prompt 留空。\n")
 		case common.ImageMethodNanoBanana:
-			guide.WriteString("- NANO_BANANA: 提供详细的英文/中文生图提示词(prompt)，描述场景、风格、细节（qwen-image-2.0）。keywords 留空。\n")
+			guide.WriteString("- NANO_BANANA: 提供详细的英文/中文生图提示词(prompt)，描述场景、风格、细节。keywords 留空。\n")
 		case common.ImageMethodMermaid:
 			guide.WriteString("- MERMAID: 在 prompt 字段生成完整的 Mermaid 代码（如流程图、架构图）。keywords 留空。\n")
 		case common.ImageMethodIconify:

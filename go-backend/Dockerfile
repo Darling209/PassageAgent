@@ -39,12 +39,22 @@ WORKDIR /app
 # - tzdata: 时区数据
 # - curl: 健康检查
 # - nodejs npm: Mermaid CLI 依赖（用于生成流程图）
+# - chromium 及相关库: Puppeteer 渲染 Mermaid 图表所需
+# PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true: 阻止 mermaid-cli 安装时下载自带 Chrome（Alpine 不兼容 glibc 版本）
+# PUPPETEER_EXECUTABLE_PATH: 让 Puppeteer 使用 apk 安装的系统 Chromium
+ENV PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true \
+    PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium-browser
 RUN apk add --no-cache \
     ca-certificates \
     tzdata \
     curl \
     nodejs \
-    npm && \
+    npm \
+    chromium \
+    nss \
+    freetype \
+    harfbuzz \
+    ttf-freefont && \
     npm install -g @mermaid-js/mermaid-cli
 
 # 设置时区

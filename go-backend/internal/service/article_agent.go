@@ -513,7 +513,7 @@ func (s *ArticleAgentService) buildMethodUsageGuide(enabledMethods []string) str
 			guide.WriteString("- PEXELS: 适合真实场景、产品照片、人物照片、自然风景等写实图片\n")
 			guide.WriteString("  使用方式：提供英文搜索关键词(keywords)，要准确、具体\n\n")
 		case common.ImageMethodNanoBanana:
-			guide.WriteString("- NANO_BANANA: 适合创意插画、信息图表、抽象概念、艺术风格等 AI 生成图片（qwen-image-2.0）\n")
+			guide.WriteString("- NANO_BANANA: 适合创意插画、信息图表、抽象概念、艺术风格等 AI 生成图片\n")
 			guide.WriteString("  使用方式：提供详细的英文生图提示词(prompt)，描述场景、风格、细节\n\n")
 		case common.ImageMethodMermaid:
 			guide.WriteString("- MERMAID: 适合流程图、架构图、时序图、关系图、甘特图等结构化图表\n")

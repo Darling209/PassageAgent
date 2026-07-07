@@ -103,9 +103,10 @@ type MermaidConfig struct {
 }
 
 // DashScopeImageConfig 阿里云 DashScope AI 生图配置
+// 支持的模型: wanx-v1, wan2.2-t2i-flash, wan2.2-t2i-plus, wan2.7-image-pro
 type DashScopeImageConfig struct {
 	APIKey string `mapstructure:"api_key"` // 可选，留空则使用 AI 配置中的 DashScope API Key
-	Model  string `mapstructure:"model"`   // qwen-image-2.0
+	Model  string `mapstructure:"model"`   // wanx-v1（通义万相）
 	Size   string `mapstructure:"size"`    // 1024*1024
 }
 

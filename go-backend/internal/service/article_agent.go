@@ -21,11 +21,12 @@ type ArticleAgentService struct {
 	imageStrategy   *ImageServiceStrategy
 	agentLogService *AgentLogService
 	sseManager      *common.SSEManager
+	webSearchService *WebSearchService
 }
 
 // NewArticleAgentService 创建文章智能体服务
 // 使用 LangChainGo OpenAI 客户端连接 DashScope（OpenAI 兼容）
-func NewArticleAgentService(cfg *config.Config, imageStrategy *ImageServiceStrategy, agentLogService *AgentLogService, sseManager *common.SSEManager) (*ArticleAgentService, error) {
+func NewArticleAgentService(cfg *config.Config, imageStrategy *ImageServiceStrategy, agentLogService *AgentLogService, sseManager *common.SSEManager, webSearchService *WebSearchService) (*ArticleAgentService, error) {
 	baseURL := "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
 	// 添加调试日志
@@ -45,10 +46,11 @@ func NewArticleAgentService(cfg *config.Config, imageStrategy *ImageServiceStrat
 	log.Printf("DashScope 客户端初始化成功")
 
 	return &ArticleAgentService{
-		llm:             llm,
-		imageStrategy:   imageStrategy,
-		agentLogService: agentLogService,
-		sseManager:      sseManager,
+		llm:              llm,
+		imageStrategy:    imageStrategy,
+		agentLogService:  agentLogService,
+		sseManager:       sseManager,
+		webSearchService: webSearchService,
 	}, nil
 }
 
@@ -86,6 +88,9 @@ func (s *ArticleAgentService) Execute(ctx context.Context, state *model.ArticleS
 		"type":    common.SSEMsgAgent2Complete,
 		"outline": state.Outline.Sections,
 	})
+
+	// 联网搜索参考素材
+	s.executeWebSearch(ctx, state)
 
 	// 智能体3：生成正文（流式）
 	log.Printf("智能体3：开始生成正文, taskId=%s", state.TaskID)
@@ -183,6 +188,60 @@ func (s *ArticleAgentService) agent2GenerateOutline(ctx context.Context, state *
 	return nil
 }
 
+// executeWebSearch 执行联网搜索（搜索失败不中断流程）
+func (s *ArticleAgentService) executeWebSearch(ctx context.Context, state *model.ArticleState) {
+	if s.webSearchService == nil || !s.webSearchService.IsAvailable() {
+		log.Printf("联网搜索服务未配置，跳过")
+		return
+	}
+
+	log.Printf("开始联网搜索参考素材, taskId=%s", state.TaskID)
+
+	// 推送搜索开始消息
+	s.sseManager.Send(state.TaskID, map[string]interface{}{
+		"type":    common.SSEMsgSearchStreaming,
+		"message": "正在搜索相关话题...",
+	})
+
+	// 构建搜索查询
+	var queries []string
+	if state.Topic != "" {
+		queries = append(queries, state.Topic+" 最新案例 数据")
+	}
+	if state.Outline != nil {
+		count := 0
+		for _, section := range state.Outline.Sections {
+			if count >= 2 {
+				break
+			}
+			if section.Title != "" {
+				queries = append(queries, section.Title+" 案例 趋势")
+				count++
+			}
+		}
+	}
+
+	if len(queries) == 0 {
+		return
+	}
+
+	results, err := s.webSearchService.SearchMultiple(ctx, queries)
+	if err != nil {
+		log.Printf("联网搜索失败（不中断流程）: %v", err)
+		return
+	}
+
+	state.SearchResults = results
+
+	// 推送搜索完成消息
+	s.sseManager.Send(state.TaskID, map[string]interface{}{
+		"type":         common.SSEMsgSearchComplete,
+		"resultsCount": len(results),
+	})
+
+	log.Printf("联网搜索完成, results=%d", len(results))
+}
+
 // agent3GenerateContent 智能体3：生成正文（流式）
 func (s *ArticleAgentService) agent3GenerateContent(ctx context.Context, state *model.ArticleState) error {
 	// 创建日志记录
@@ -207,6 +266,7 @@ func (s *ArticleAgentService) agent3GenerateContent(ctx context.Context, state *
 	prompt := strings.ReplaceAll(common.Agent3ContentPrompt, "{mainTitle}", state.Title.MainTitle)
 	prompt = strings.ReplaceAll(prompt, "{subTitle}", state.Title.SubTitle)
 	prompt = strings.ReplaceAll(prompt, "{outline}", string(outlineJSON))
+	prompt = strings.ReplaceAll(prompt, "{searchResultsSection}", s.buildSearchResultsSection(state.SearchResults))
 	agentLog.Prompt = &prompt
 
 	var contentBuilder strings.Builder
@@ -573,6 +633,9 @@ func (s *ArticleAgentService) ExecutePhase2(ctx context.Context, state *model.Ar
 func (s *ArticleAgentService) ExecutePhase3(ctx context.Context, state *model.ArticleState) error {
 	log.Printf("阶段3：开始生成正文+配图, taskId=%s", state.TaskID)
 
+	// 联网搜索参考素材
+	s.executeWebSearch(ctx, state)
+
 	// 智能体3：生成正文（流式）
 	log.Printf("智能体3：开始生成正文, taskId=%s", state.TaskID)
 	if err := s.agent3GenerateContent(ctx, state); err != nil {
@@ -748,6 +811,24 @@ func (s *ArticleAgentService) AiModifyOutline(ctx context.Context, taskID, mainT
 	agentLog.OutputData = &outputDataStr
 	log.Printf("AI修改大纲成功, sectionsCount=%d", len(outlineResult.Sections))
 	return outlineResult.Sections, nil
+}
+
+// buildSearchResultsSection 构建搜索结果注入文本
+func (s *ArticleAgentService) buildSearchResultsSection(results []model.SearchResult) string {
+	if len(results) == 0 {
+		return ""
+	}
+
+	var sb strings.Builder
+	sb.WriteString(common.SearchResultsSection)
+
+	var searchContent strings.Builder
+	for i, r := range results {
+		searchContent.WriteString(fmt.Sprintf("%d. 【%s】%s\n   来源: %s\n", i+1, r.Title, r.Content, r.URL))
+	}
+
+	result := strings.ReplaceAll(sb.String(), "{searchResults}", searchContent.String())
+	return result
 }
 
 // getStylePrompt 根据风格获取对应的 Prompt 附加内容

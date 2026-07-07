@@ -23,6 +23,7 @@ type Config struct {
 	EmojiPack  EmojiPackConfig  `mapstructure:"emoji_pack"`
 	COS        COSConfig        `mapstructure:"cos"`
 	Stripe     StripeConfig     `mapstructure:"stripe"`
+	WebSearch  WebSearchConfig  `mapstructure:"web_search"`
 	Log        LogConfig        `mapstructure:"log"`
 }
 
@@ -136,6 +137,13 @@ type StripeConfig struct {
 	CancelURL     string `mapstructure:"cancel_url"`
 }
 
+// WebSearchConfig 联网搜索配置（Tavily）
+type WebSearchConfig struct {
+	Enabled    bool   `mapstructure:"enabled"`
+	APIKey     string `mapstructure:"api_key"`
+	MaxResults int    `mapstructure:"max_results"` // 每次搜索最大结果数，默认 5
+}
+
 // LogConfig 日志配置
 type LogConfig struct {
 	Level    string `mapstructure:"level"`
@@ -217,6 +225,14 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if val := getEnv("STRIPE_WEBHOOK_SECRET", ""); val != "" {
 		cfg.Stripe.WebhookSecret = val
+	}
+
+	// 联网搜索配置
+	if val := getEnv("WEB_SEARCH_API_KEY", ""); val != "" {
+		cfg.WebSearch.APIKey = val
+	}
+	if val := getEnv("WEB_SEARCH_ENABLED", ""); val != "" {
+		cfg.WebSearch.Enabled = val == "true" || val == "1"
 	}
 
 	// 腾讯云 COS 配置

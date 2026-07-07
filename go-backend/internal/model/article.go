@@ -124,6 +124,7 @@ type ArticleState struct {
 	TitleOptions            []TitleOption      `json:"titleOptions"`        // 标题方案列表
 	Title                   *TitleResult       `json:"title"`
 	Outline                 *OutlineResult     `json:"outline"`
+	SearchResults           []SearchResult     `json:"searchResults"`           // 联网搜索结果
 	Content                 string             `json:"content"`
 	ContentWithPlaceholders string             `json:"contentWithPlaceholders"` // 包含占位符的正文
 	FullContent             string             `json:"fullContent"`
@@ -175,4 +176,11 @@ type ImageResult struct {
 	SectionTitle  string `json:"sectionTitle"`
 	Description   string `json:"description"`
 	PlaceholderID string `json:"placeholderId"` // {{IMAGE_PLACEHOLDER_N}}
+}
+
+// SearchResult 联网搜索结果
+type SearchResult struct {
+	Title   string `json:"title"`
+	URL     string `json:"url"`
+	Content string `json:"content"` // 摘要/内容片段
 }

@@ -222,7 +222,7 @@
           </div>
 
           <!-- 配图进度 -->
-          <div v-if="currentStep === 4 && imageProgress > 0" class="image-progress-box">
+          <div v-if="currentStep === 5 && imageProgress > 0" class="image-progress-box">
             <div class="progress-header">
               <PictureOutlined />
               <span>正在生成配图</span>
@@ -576,10 +576,11 @@ const isVip = computed(() => checkIsVip(loginUserStore.loginUser))
 const quota = computed(() => loginUserStore.loginUser.quota ?? 0)
 const hasQuota = computed(() => checkHasQuota(loginUserStore.loginUser))
 
-// 智能体步骤（对应后端 6 个步骤）
+// 智能体步骤（对应后端 7 个步骤）
 const agentSteps = [
   { title: '生成标题', description: 'AI 分析选题，生成吸睛标题' },
   { title: '规划大纲', description: '构建文章结构，理清脉络' },
+  { title: '联网搜索', description: '搜索最新案例和数据作为参考' },
   { title: '撰写正文', description: '流式生成高质量文章内容' },
   { title: '分析配图', description: '智能分析配图需求和位置' },
   { title: '生成配图', description: '自动匹配高清无版权图片' },
@@ -822,10 +823,21 @@ const handleSSEMessage = (msg: SSEMessage) => {
       // 不改变 currentStep，保持在步骤1，等用户确认大纲后才进入步骤2
       break
 
-    case 'AGENT3_STREAMING':
-      // 正文流式输出，进入步骤2（撰写正文）
-      currentPhase.value = 'CONTENT_GENERATING'
+    case 'SEARCH_STREAMING':
+      // 联网搜索进行中
       currentStep.value = 2
+      addLog(msg.message || '正在联网搜索参考素材...', 'info')
+      break
+
+    case 'SEARCH_COMPLETE':
+      // 联网搜索完成
+      addLog(`联网搜索完成，找到 ${msg.resultsCount || 0} 条参考素材`, 'success')
+      break
+
+    case 'AGENT3_STREAMING':
+      // 正文流式输出，进入步骤3（撰写正文）
+      currentPhase.value = 'CONTENT_GENERATING'
+      currentStep.value = 3
       isStreaming.value = true
       article.value.content += msg.content || ''
       scrollToBottom()
@@ -834,13 +846,13 @@ const handleSSEMessage = (msg: SSEMessage) => {
     case 'AGENT3_COMPLETE':
       // 正文完成，进入配图分析步骤
       isStreaming.value = false
-      currentStep.value = 3
+      currentStep.value = 4
       addLog('正文生成完成', 'success')
       break
 
     case 'AGENT4_COMPLETE':
       // 配图分析完成，进入配图生成步骤
-      currentStep.value = 4
+      currentStep.value = 5
       totalImages.value = msg.imageRequirements?.length || 5
       addLog(`配图需求分析完成，共 ${totalImages.value} 张`, 'success')
       break
@@ -854,7 +866,7 @@ const handleSSEMessage = (msg: SSEMessage) => {
 
     case 'AGENT5_COMPLETE':
       // 所有配图完成，进入图文合成步骤
-      currentStep.value = 5
+      currentStep.value = 6
       article.value.images = msg.images
       addLog('所有配图生成完成', 'success')
       break
@@ -869,7 +881,7 @@ const handleSSEMessage = (msg: SSEMessage) => {
     case 'ALL_COMPLETE':
       // 全部完成
       currentPhase.value = 'COMPLETED'
-      currentStep.value = 6
+      currentStep.value = 7
       isCompleted.value = true
       message.success('文章创作完成!')
       addLog('✨ 文章创作完成！', 'success')

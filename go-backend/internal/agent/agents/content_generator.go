@@ -57,6 +57,7 @@ func (a *ContentGeneratorAgent) Execute(ctx context.Context, state *model.Articl
 	prompt := strings.ReplaceAll(common.Agent3ContentPrompt, "{mainTitle}", state.Title.MainTitle)
 	prompt = strings.ReplaceAll(prompt, "{subTitle}", state.Title.SubTitle)
 	prompt = strings.ReplaceAll(prompt, "{outline}", string(outlineJSON))
+	prompt = strings.ReplaceAll(prompt, "{searchResultsSection}", a.buildSearchResultsSection(state.SearchResults))
 	prompt += a.getStylePrompt(state.Style)
 	agentLog.Prompt = &prompt
 
@@ -110,6 +111,23 @@ func (a *ContentGeneratorAgent) callLLMWithStreaming(ctx context.Context, prompt
 	}
 
 	return contentBuilder.String(), nil
+}
+
+// buildSearchResultsSection 构建搜索结果注入文本
+func (a *ContentGeneratorAgent) buildSearchResultsSection(results []model.SearchResult) string {
+	if len(results) == 0 {
+		return ""
+	}
+
+	var sb strings.Builder
+	sb.WriteString(common.SearchResultsSection)
+
+	var searchContent strings.Builder
+	for i, r := range results {
+		searchContent.WriteString(fmt.Sprintf("%d. 【%s】%s\n   来源: %s\n", i+1, r.Title, r.Content, r.URL))
+	}
+
+	return strings.ReplaceAll(sb.String(), "{searchResults}", searchContent.String())
 }
 
 // getStylePrompt 根据风格获取对应的 Prompt 附加内容

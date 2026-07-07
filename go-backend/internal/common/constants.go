@@ -49,6 +49,8 @@ const (
 	SSEMsgMergeComplete    = "MERGE_COMPLETE"    // 图文合成完成
 	SSEMsgAllComplete      = "ALL_COMPLETE"      // 全部完成
 	SSEMsgError            = "ERROR"             // 错误消息
+	SSEMsgSearchComplete   = "SEARCH_COMPLETE"   // 联网搜索完成
+	SSEMsgSearchStreaming  = "SEARCH_STREAMING"  // 联网搜索进行中
 )
 
 // Pexels 相关常量

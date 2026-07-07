@@ -95,21 +95,28 @@ func New(cfg *config.Config) (*App, error) {
 
 	log.Println("图片服务策略初始化完成，已注册 7 个图片服务（含降级服务）")
 
+	// 联网搜索服务
+	webSearchService := service.NewWebSearchService(cfg.WebSearch)
+	if webSearchService.IsAvailable() {
+		log.Printf("联网搜索服务已启用, maxResults=%d", cfg.WebSearch.MaxResults)
+	} else {
+		log.Println("联网搜索服务未配置（设置 WEB_SEARCH_API_KEY 启用）")
+	}
+
 	// 智能体服务（注入 agentLogService）
-	agentService, err := service.NewArticleAgentService(cfg, imageStrategy, agentLogService, sseManager)
+	agentService, err := service.NewArticleAgentService(cfg, imageStrategy, agentLogService, sseManager, webSearchService)
 	if err != nil {
 		return nil, fmt.Errorf("init agent service: %w", err)
 	}
 
 	// 获取 LLM 实例（从 agentService 中获取，避免重复初始化）
-	// 注意：这里我们需要从 agentService 暴露 llm，或者重新创建一个
-	// 为了简化，我们创建多智能体编排器，它会在内部创建 LLM
 	orchestrator := agent.NewArticleAgentOrchestrator(
 		cfg,
-		agentService.GetLLM(), // 假设我们添加一个 GetLLM 方法
+		agentService.GetLLM(),
 		agentLogService,
 		sseManager,
 		imageStrategy,
+		webSearchService,
 	)
 
 	log.Printf("智能体编排器初始化完成，启用状态: %v", cfg.Agent.Orchestrator.Enabled)

@@ -68,6 +68,7 @@ const Agent3ContentPrompt = `你是一位资深的内容创作者,擅长撰写�
 副标题：{subTitle}
 大纲：
 {outline}
+{searchResultsSection}
 
 要求:
 1. 内容要充实,每个章节300-400字
@@ -75,8 +76,20 @@ const Agent3ContentPrompt = `你是一位资深的内容创作者,擅长撰写�
 3. 适当使用金句,增强可读性
 4. 添加过渡句,确保逻辑连贯
 5. 使用 Markdown 格式,章节使用 ## 标题
+6. 如果提供了联网搜索参考素材，请合理引用其中的真实案例、数据和事件来丰富文章内容，引用时注明来源
 
 请直接返回 Markdown 格式的正文内容,不要有其他内容。`
+
+// SearchResultsSection 联网搜索结果注入模板（动态插入到 Agent3ContentPrompt）
+const SearchResultsSection = `
+
+【联网搜索参考素材】以下是与本文主题相关的最新资料，请参考这些真实案例和数据来丰富文章内容：
+{searchResults}
+
+要求：
+- 引用真实案例时请注明来源
+- 优先使用最新的数据和事件
+- 不要编造不存在的案例，只使用搜索结果中提供的素材`
 
 // Agent4ImageRequirementsPrompt 配图需求分析（占位符方案）
 // 注意：{availableMethods} 和 {methodUsageGuide} 需要在运行时动态替换

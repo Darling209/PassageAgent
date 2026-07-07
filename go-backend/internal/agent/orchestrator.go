@@ -26,6 +26,7 @@ type ArticleAgentOrchestrator struct {
 	imageStrategy          *service.ImageServiceStrategy
 	titleGenerator         Agent
 	outlineGenerator       Agent
+	webSearcher            Agent
 	contentGenerator       Agent
 	imageAnalyzer          Agent
 	parallelImageGenerator Agent
@@ -39,6 +40,7 @@ func NewArticleAgentOrchestrator(
 	agentLogService *service.AgentLogService,
 	sseManager *common.SSEManager,
 	imageStrategy *service.ImageServiceStrategy,
+	searchService *service.WebSearchService,
 ) *ArticleAgentOrchestrator {
 	return &ArticleAgentOrchestrator{
 		cfg:                    cfg,
@@ -48,6 +50,7 @@ func NewArticleAgentOrchestrator(
 		imageStrategy:          imageStrategy,
 		titleGenerator:         agents.NewTitleGeneratorAgent(llm, agentLogService),
 		outlineGenerator:       agents.NewOutlineGeneratorAgent(llm),
+		webSearcher:            agents.NewWebSearchAgent(searchService, agentLogService, sseManager),
 		contentGenerator:       agents.NewContentGeneratorAgent(llm, agentLogService),
 		imageAnalyzer:          agents.NewImageAnalyzerAgent(llm, agentLogService),
 		parallelImageGenerator: parallel.NewParallelImageGenerator(imageStrategy),
@@ -103,6 +106,12 @@ func (o *ArticleAgentOrchestrator) ExecutePhase3(ctx context.Context, state *mod
 
 	// 将 streamHandler 设置到 context 中
 	ctx = agentContext.WithStreamHandler(ctx, agentContext.StreamHandler(streamHandler))
+
+	// 智能体（搜索）：联网搜索参考素材
+	log.Printf("联网搜索（多智能体编排）：开始搜索参考素材, taskId=%s", state.TaskID)
+	if err := o.webSearcher.Execute(ctx, state); err != nil {
+		log.Printf("联网搜索失败（不中断流程）: %v", err)
+	}
 
 	// 智能体3：生成正文（流式）
 	log.Printf("智能体3（多智能体编排）：开始生成正文, taskId=%s", state.TaskID)

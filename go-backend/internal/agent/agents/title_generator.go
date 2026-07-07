@@ -8,41 +8,41 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tmc/langchaingo/llms"
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
+
 	"github.com/yupi/ai-passage-creator/internal/common"
-	"github.com/yupi/ai-passage-creator/internal/model"
+	aimodel "github.com/yupi/ai-passage-creator/internal/model"
 	"github.com/yupi/ai-passage-creator/internal/service"
 )
 
 // TitleGeneratorAgent 标题生成 Agent
 // 根据选题生成 3-5 个爆款标题方案
 type TitleGeneratorAgent struct {
-	llm             llms.Model
+	chatModel       model.ToolCallingChatModel
 	agentLogService *service.AgentLogService
 }
 
 // NewTitleGeneratorAgent 创建标题生成 Agent
-func NewTitleGeneratorAgent(llm llms.Model, agentLogService *service.AgentLogService) *TitleGeneratorAgent {
+func NewTitleGeneratorAgent(chatModel model.ToolCallingChatModel, agentLogService *service.AgentLogService) *TitleGeneratorAgent {
 	return &TitleGeneratorAgent{
-		llm:             llm,
+		chatModel:       chatModel,
 		agentLogService: agentLogService,
 	}
 }
 
-// Execute 执行标题生成任务
-func (a *TitleGeneratorAgent) Execute(ctx context.Context, state *model.ArticleState) error {
+// Execute 执行标题生成任务（使用 eino Generate）
+func (a *TitleGeneratorAgent) Execute(ctx context.Context, state *aimodel.ArticleState) error {
 	log.Printf("TitleGeneratorAgent 开始执行: topic=%s, style=%s", state.Topic, state.Style)
 
-	// 创建日志记录
 	startTime := time.Now()
-	agentLog := &model.AgentLog{
+	agentLog := &aimodel.AgentLog{
 		TaskID:    state.TaskID,
 		AgentName: "agent1_generate_titles",
 		StartTime: startTime,
 		Status:    "RUNNING",
 	}
 
-	// 使用 defer 确保日志一定会被保存
 	defer func() {
 		endTime := time.Now()
 		agentLog.EndTime = &endTime
@@ -51,15 +51,15 @@ func (a *TitleGeneratorAgent) Execute(ctx context.Context, state *model.ArticleS
 		a.agentLogService.SaveLogAsync(agentLog)
 	}()
 
-	// 构建 prompt
 	prompt := strings.ReplaceAll(common.Agent1TitlePrompt, "{topic}", state.Topic)
 	prompt += a.getStylePrompt(state.Style)
 	agentLog.Prompt = &prompt
 
 	log.Printf("TitleGeneratorAgent：发送请求到 LLM, promptLength=%d", len(prompt))
 
-	// 调用 LLM
-	content, err := llms.GenerateFromSinglePrompt(ctx, a.llm, prompt)
+	msg, err := a.chatModel.Generate(ctx, []*schema.Message{
+		schema.UserMessage(prompt),
+	})
 	if err != nil {
 		log.Printf("TitleGeneratorAgent：LLM 调用失败, error=%v", err)
 		agentLog.Status = "FAILED"
@@ -68,10 +68,10 @@ func (a *TitleGeneratorAgent) Execute(ctx context.Context, state *model.ArticleS
 		return fmt.Errorf("LLM call failed: %w", err)
 	}
 
+	content := msg.Content
 	log.Printf("TitleGeneratorAgent：收到响应, contentLength=%d", len(content))
 
-	// 解析标题方案列表
-	var titleOptions []model.TitleOption
+	var titleOptions []aimodel.TitleOption
 	if err := json.Unmarshal([]byte(content), &titleOptions); err != nil {
 		log.Printf("TitleGeneratorAgent：标题方案解析失败, content=%s", content)
 		agentLog.Status = "FAILED"
@@ -82,7 +82,6 @@ func (a *TitleGeneratorAgent) Execute(ctx context.Context, state *model.ArticleS
 
 	state.TitleOptions = titleOptions
 	agentLog.Status = "SUCCESS"
-	// 将输出数据转换为 JSON 格式
 	outputDataJSON, _ := json.Marshal(map[string]interface{}{
 		"optionsCount": len(titleOptions),
 		"message":      fmt.Sprintf("生成 %d 个标题方案", len(titleOptions)),

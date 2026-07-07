@@ -68,12 +68,12 @@ mermaid:
   height: 800
   timeout: 30000
 
-# Nano Banana (Gemini) AI 生图配置（可选，VIP 功能）
-nano_banana:
-  api_key: ""  # https://aistudio.google.com/apikey
-  model: "gemini-2.5-flash-image"
-  aspect_ratio: "16:9"
-  image_size: "1024x1024"
+# 阿里云 DashScope AI 生图配置（可选，VIP 功能）
+# api_key 留空则复用上方 dashscope.api_key
+dashscope_image:
+  api_key: ""  # 可选，留空则使用 AI 配置中的 DashScope API Key
+  model: "qwen-image-2.0"
+  size: "1024*1024"
 
 # SVG 概念示意图配置
 svg_diagram:

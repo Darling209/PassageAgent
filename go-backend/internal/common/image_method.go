@@ -56,7 +56,7 @@ func GetDescription(method string) string {
 	case ImageMethodPexels:
 		return "Pexels 图库"
 	case ImageMethodNanoBanana:
-		return "Nano Banana AI 生图"
+		return "DashScope AI 生图"
 	case ImageMethodMermaid:
 		return "Mermaid 流程图生成"
 	case ImageMethodIconify:

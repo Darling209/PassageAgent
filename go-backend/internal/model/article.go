@@ -1,6 +1,9 @@
 package model
 
-import "time"
+import (
+	"sync"
+	"time"
+)
 
 // Article 文章实体
 type Article struct {
@@ -23,6 +26,7 @@ type Article struct {
 	EnabledImageMethods *string    `gorm:"column:enabledImageMethods;type:json" json:"enabledImageMethods"` // 允许的配图方式列表（JSON格式）
 	CreateTime          time.Time  `gorm:"column:createTime;autoCreateTime;index:idx_createTime" json:"createTime"`
 	CompletedTime       *time.Time `gorm:"column:completedTime" json:"completedTime"`
+	GenerationStats     *string    `gorm:"column:generationStats;type:json" json:"generationStats"` // 生成统计（耗时/Token/工具调用）
 	UpdateTime          time.Time  `gorm:"column:updateTime;autoUpdateTime" json:"updateTime"`
 	IsDelete            int        `gorm:"column:isDelete;default:0" json:"-"`
 }
@@ -68,6 +72,7 @@ type ArticleInfo struct {
 	ErrorMessage        *string          `json:"errorMessage"`
 	Style               string           `json:"style"`               // 文章风格
 	EnabledImageMethods []string         `json:"enabledImageMethods"` // 允许的配图方式列表
+	GenerationStats     *GenerationStats `json:"generationStats"`     // 生成统计
 	CreateTime          time.Time        `json:"createTime"`
 	CompletedTime       *time.Time       `json:"completedTime"`
 }
@@ -109,6 +114,13 @@ func (a *Article) ToArticleInfo() *ArticleInfo {
 	if a.EnabledImageMethods != nil && *a.EnabledImageMethods != "" {
 		parseJSON(*a.EnabledImageMethods, &info.EnabledImageMethods)
 	}
+	if a.GenerationStats != nil && *a.GenerationStats != "" {
+		var stats GenerationStats
+		parseJSON(*a.GenerationStats, &stats)
+		if stats.DurationMs > 0 || stats.TotalTokens > 0 {
+			info.GenerationStats = &stats
+		}
+	}
 
 	return info
 }
@@ -130,7 +142,61 @@ type ArticleState struct {
 	FullContent             string             `json:"fullContent"`
 	ImageRequirements       []ImageRequirement `json:"imageRequirements"`
 	Images                  []ImageResult      `json:"images"`
+
+	// === 章节级并行状态 ===
+	// ChapterResults 各章节生成结果（按 section 序号索引）
+	ChapterResults  map[int]*ChapterResult `json:"chapterResults,omitempty"`
+	// ChapterContexts 各章节的上下文信息（用于连贯性注入），key = section序号
+	ChapterContexts map[int]string `json:"chapterContexts,omitempty"`
+
+	// === 运行时统计采集 ===
+	StartTime             int64           `json:"-"` // 文章生成开始时间（UnixMillis）
+	TotalPromptTokens     int             `json:"-"` // 提示词 Token 累计
+	TotalCompletionTokens int             `json:"-"` // 补全 Token 累计
+	TotalTokens           int             `json:"-"` // 总 Token 累计
+	ToolCalls             []AgentToolCall `json:"-"` // 工具调用记录列表
+	muStats               sync.Mutex      `json:"-"` // 保护并发写入
 }
+
+// AddTokenUsage 并发安全地累加 Token 用量
+func (s *ArticleState) AddTokenUsage(promptTokens, completionTokens, totalTokens int) {
+	s.muStats.Lock()
+	defer s.muStats.Unlock()
+	s.TotalPromptTokens += promptTokens
+	s.TotalCompletionTokens += completionTokens
+	s.TotalTokens += totalTokens
+}
+
+// AddToolCall 并发安全地追加工具调用记录
+func (s *ArticleState) AddToolCall(agentName, toolName string) {
+	s.muStats.Lock()
+	defer s.muStats.Unlock()
+	s.ToolCalls = append(s.ToolCalls, AgentToolCall{
+		AgentName: agentName,
+		ToolName:  toolName,
+		Timestamp: time.Now().UnixMilli(),
+	})
+}
+
+// ChapterResult 单个章节的生成结果
+type ChapterResult struct {
+	Section                  int                `json:"section"`
+	Title                    string             `json:"title"`
+	Content                  string             `json:"content"`                  // 该章节正文
+	ContentWithPlaceholders  string             `json:"contentWithPlaceholders"`  // 含占位符的版本
+	ImageRequirements        []ImageRequirement `json:"imageRequirements"`
+	Images                   []ImageResult      `json:"images"`
+	Status                   string             `json:"status"` // PENDING / GENERATING / CONTENT_DONE / IMAGES_DONE / FAILED
+}
+
+// ChapterStatus 章节状态常量
+const (
+	ChapterStatusPending    = "PENDING"
+	ChapterStatusGenerating = "GENERATING"
+	ChapterStatusContentDone = "CONTENT_DONE"
+	ChapterStatusImagesDone  = "IMAGES_DONE"
+	ChapterStatusFailed      = "FAILED"
+)
 
 // TitleOption 标题方案
 type TitleOption struct {
@@ -161,7 +227,8 @@ type ImageRequirement struct {
 	Position      int    `json:"position"`
 	Type          string `json:"type"`
 	SectionTitle  string `json:"sectionTitle"`
-	ImageSource   string `json:"imageSource"` // PEXELS/NANO_BANANA/MERMAID/ICONIFY/EMOJI_PACK/SVG_DIAGRAM
+	SectionIndex  int    `json:"sectionIndex"`  // 所属章节序号（升级：支持章节级配图）
+	ImageSource   string `json:"imageSource"`   // PEXELS/NANO_BANANA/MERMAID/ICONIFY/EMOJI_PACK/SVG_DIAGRAM
 	Keywords      string `json:"keywords"`
 	Prompt        string `json:"prompt"`
 	PlaceholderID string `json:"placeholderId"` // {{IMAGE_PLACEHOLDER_N}}
@@ -176,6 +243,22 @@ type ImageResult struct {
 	SectionTitle  string `json:"sectionTitle"`
 	Description   string `json:"description"`
 	PlaceholderID string `json:"placeholderId"` // {{IMAGE_PLACEHOLDER_N}}
+}
+
+// AgentToolCall 工具调用记录
+type AgentToolCall struct {
+	AgentName string `json:"agentName"` // agent3_generate_content / chapter_writer_2
+	ToolName  string `json:"toolName"`  // web_search / fact_check / seo_optimize
+	Timestamp int64  `json:"timestamp"` // UnixMillis
+}
+
+// GenerationStats 文章生成统计
+type GenerationStats struct {
+	DurationMs            int             `json:"durationMs"`
+	TotalPromptTokens     int             `json:"totalPromptTokens"`
+	TotalCompletionTokens int             `json:"totalCompletionTokens"`
+	TotalTokens           int             `json:"totalTokens"`
+	ToolCalls             []AgentToolCall `json:"toolCalls"`
 }
 
 // SearchResult 联网搜索结果

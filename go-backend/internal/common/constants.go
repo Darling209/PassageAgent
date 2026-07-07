@@ -41,7 +41,7 @@ const (
 	SSEMsgAgent2Streaming  = "AGENT2_STREAMING"  // 智能体2流式输出（大纲）
 	SSEMsgAgent2Complete   = "AGENT2_COMPLETE"   // 智能体2完成（生成大纲）
 	SSEMsgOutlineGenerated = "OUTLINE_GENERATED" // 大纲已生成（等待用户编辑）
-	SSEMsgAgent3Streaming  = "AGENT3_STREAMING"  // 智能体3流式输出（正文）
+	SSEMsgAgent3Streaming  = "AGENT3_STREAMING"  // 智能体3流式输出（正文）- 保留用于向后兼容
 	SSEMsgAgent3Complete   = "AGENT3_COMPLETE"   // 智能体3完成（生成正文）
 	SSEMsgAgent4Complete   = "AGENT4_COMPLETE"   // 智能体4完成（配图需求分析）
 	SSEMsgImageComplete    = "IMAGE_COMPLETE"    // 单张配图完成
@@ -51,6 +51,18 @@ const (
 	SSEMsgError            = "ERROR"             // 错误消息
 	SSEMsgSearchComplete   = "SEARCH_COMPLETE"   // 联网搜索完成
 	SSEMsgSearchStreaming  = "SEARCH_STREAMING"  // 联网搜索进行中
+	SSEMsgSearchToolCall   = "SEARCH_TOOL_CALL"  // 搜索工具被调用（新：LLM 自主搜索）
+	SSEMsgFactCheckCall    = "FACT_CHECK_CALL"   // 事实核查工具被调用
+	SSEMsgSEOCall          = "SEO_CALL"          // SEO优化工具被调用
+
+	// === 升级：章节级并行 SSE 消息类型 ===
+	SSEMsgChapterPhaseStart     = "CHAPTER_PHASE_START"     // 进入章节并行生成阶段
+	SSEMsgChapterStart          = "CHAPTER_START"           // 单个章节开始生成
+	SSEMsgChapterStreaming      = "CHAPTER_STREAMING"       // 章节级正文流式输出
+	SSEMsgChapterContentDone    = "CHAPTER_CONTENT_DONE"    // 单个章节正文完成
+	SSEMsgChapterImageAnalysis  = "CHAPTER_IMAGE_ANALYSIS"  // 单个章节配图需求分析完成
+	SSEMsgChapterImageGenerating = "CHAPTER_IMAGE_GENERATING" // 单个章节开始生成配图
+	SSEMsgAllChaptersDone       = "ALL_CHAPTERS_DONE"       // 所有章节处理完成，等待合并
 )
 
 // Pexels 相关常量

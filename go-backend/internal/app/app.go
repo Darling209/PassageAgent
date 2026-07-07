@@ -78,7 +78,7 @@ func New(cfg *config.Config) (*App, error) {
 	pexelsService := service.NewPexelsService(cfg)
 	iconifyService := service.NewIconifyService(cfg.Iconify)
 	mermaidService := service.NewMermaidService(cfg.Mermaid)
-	nanoBananaService := service.NewNanoBananaService(cfg.NanoBanana)
+	dashScopeImageService := service.NewDashScopeImageService(cfg.DashScopeImage)
 	svgDiagramService := service.NewSVGDiagramService(cfg.SVGDiagram, cfg.AI)
 	emojiPackService := service.NewEmojiPackService(cfg.EmojiPack)
 	picsumService := service.NewPicsumService() // 降级服务
@@ -88,7 +88,7 @@ func New(cfg *config.Config) (*App, error) {
 	imageStrategy.RegisterService(pexelsService)
 	imageStrategy.RegisterService(iconifyService)
 	imageStrategy.RegisterService(mermaidService)
-	imageStrategy.RegisterService(nanoBananaService)
+	imageStrategy.RegisterService(dashScopeImageService)
 	imageStrategy.RegisterService(svgDiagramService)
 	imageStrategy.RegisterService(emojiPackService)
 	imageStrategy.RegisterService(picsumService) // 注册降级服务
@@ -103,23 +103,26 @@ func New(cfg *config.Config) (*App, error) {
 		log.Println("联网搜索服务未配置（设置 WEB_SEARCH_API_KEY 启用）")
 	}
 
-	// 智能体服务（注入 agentLogService）
+	// 智能体服务（使用 eino 框架注入 agentLogService）
 	agentService, err := service.NewArticleAgentService(cfg, imageStrategy, agentLogService, sseManager, webSearchService)
 	if err != nil {
 		return nil, fmt.Errorf("init agent service: %w", err)
 	}
 
-	// 获取 LLM 实例（从 agentService 中获取，避免重复初始化）
+	// 获取 eino ChatModel 实例（从 agentService 中获取，避免重复初始化）
+	chatModel := agentService.GetChatModel()
+
+	// 创建多智能体编排器（使用 eino 框架）
 	orchestrator := agent.NewArticleAgentOrchestrator(
 		cfg,
-		agentService.GetLLM(),
+		chatModel,
 		agentLogService,
 		sseManager,
 		imageStrategy,
 		webSearchService,
 	)
 
-	log.Printf("智能体编排器初始化完成，启用状态: %v", cfg.Agent.Orchestrator.Enabled)
+	log.Printf("智能体编排器初始化完成（eino 框架），启用状态: %v", cfg.Agent.Orchestrator.Enabled)
 
 	articleService := service.NewArticleService(
 		articleStore,
@@ -186,7 +189,6 @@ func initRedis(cfg *config.Config) (*redis.Client, error) {
 		DB:       cfg.Redis.DB,
 	})
 
-	// 测试连接
 	ctx := context.Background()
 	if err := client.Ping(ctx).Err(); err != nil {
 		return nil, fmt.Errorf("redis ping: %w", err)
@@ -198,7 +200,6 @@ func initRedis(cfg *config.Config) (*redis.Client, error) {
 
 // Close 关闭资源
 func (a *App) Close() error {
-	// 关闭数据库
 	sqlDB, err := a.DB.DB()
 	if err != nil {
 		return err
@@ -207,7 +208,6 @@ func (a *App) Close() error {
 		return err
 	}
 
-	// 关闭 Redis
 	if a.RedisClient != nil {
 		if err := a.RedisClient.Close(); err != nil {
 			log.Printf("close redis: %v", err)

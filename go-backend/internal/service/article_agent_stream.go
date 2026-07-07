@@ -8,23 +8,22 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tmc/langchaingo/llms"
+	"github.com/cloudwego/eino/schema"
+
 	"github.com/yupi/ai-passage-creator/internal/common"
-	"github.com/yupi/ai-passage-creator/internal/model"
+	aimodel "github.com/yupi/ai-passage-creator/internal/model"
 )
 
-// agent2GenerateOutlineStream 智能体2：生成大纲（流式输出）
-func (s *ArticleAgentService) agent2GenerateOutlineStream(ctx context.Context, state *model.ArticleState) error {
-	// 创建日志记录
+// agent2GenerateOutlineStream 智能体2：生成大纲（流式输出，使用 eino Stream）
+func (s *ArticleAgentService) agent2GenerateOutlineStream(ctx context.Context, state *aimodel.ArticleState) error {
 	startTime := time.Now()
-	agentLog := &model.AgentLog{
+	agentLog := &aimodel.AgentLog{
 		TaskID:    state.TaskID,
 		AgentName: "agent2_generate_outline",
 		StartTime: startTime,
 		Status:    "RUNNING",
 	}
 
-	// 使用 defer 确保日志一定会被保存
 	defer func() {
 		endTime := time.Now()
 		agentLog.EndTime = &endTime
@@ -33,7 +32,6 @@ func (s *ArticleAgentService) agent2GenerateOutlineStream(ctx context.Context, s
 		s.agentLogService.SaveLogAsync(agentLog)
 	}()
 
-	// 构建 prompt，根据是否有用户补充描述插入对应部分
 	descriptionSection := ""
 	if state.UserDescription != "" {
 		descriptionSection = strings.ReplaceAll(common.Agent2DescriptionSection, "{userDescription}", state.UserDescription)
@@ -45,23 +43,10 @@ func (s *ArticleAgentService) agent2GenerateOutlineStream(ctx context.Context, s
 	prompt += s.getStylePrompt(state.Style)
 	agentLog.Prompt = &prompt
 
-	var contentBuilder strings.Builder
-
-	// 流式生成
-	_, err := s.llm.GenerateContent(ctx, []llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeHuman, prompt),
-	}, llms.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
-		text := string(chunk)
-		contentBuilder.WriteString(text)
-
-		// 推送流式内容
-		s.sendMessage(state.TaskID, map[string]interface{}{
-			"type":    common.SSEMsgAgent2Streaming,
-			"content": text,
-		})
-		return nil
-	}))
-
+	// 使用 eino Stream API
+	streamReader, err := s.chatModel.Stream(ctx, []*schema.Message{
+		schema.UserMessage(prompt),
+	})
 	if err != nil {
 		agentLog.Status = "FAILED"
 		errMsg := err.Error()
@@ -69,9 +54,33 @@ func (s *ArticleAgentService) agent2GenerateOutlineStream(ctx context.Context, s
 		return err
 	}
 
+	var contentBuilder strings.Builder
+	var lastChunk *schema.Message
+	for {
+		chunk, err := streamReader.Recv()
+		if err != nil {
+			break // io.EOF or error
+		}
+		text := chunk.Content
+		contentBuilder.WriteString(text)
+		lastChunk = chunk // 记录最后一个 chunk（包含 Token 用量）
+
+		s.sendMessage(state.TaskID, map[string]interface{}{
+			"type":    common.SSEMsgAgent2Streaming,
+			"content": text,
+		})
+	}
+
+	// 采集 Token 用量（最后一个 chunk 通常包含 usage）
+	if lastChunk != nil && lastChunk.ResponseMeta != nil && lastChunk.ResponseMeta.Usage != nil {
+		state.AddTokenUsage(lastChunk.ResponseMeta.Usage.PromptTokens,
+			lastChunk.ResponseMeta.Usage.CompletionTokens,
+			lastChunk.ResponseMeta.Usage.TotalTokens)
+	}
+
 	content := contentBuilder.String()
 
-	var outline model.OutlineResult
+	var outline aimodel.OutlineResult
 	if err := json.Unmarshal([]byte(content), &outline); err != nil {
 		log.Printf("智能体2：大纲解析失败, content=%s", content)
 		agentLog.Status = "FAILED"
@@ -82,7 +91,6 @@ func (s *ArticleAgentService) agent2GenerateOutlineStream(ctx context.Context, s
 
 	state.Outline = &outline
 	agentLog.Status = "SUCCESS"
-	// 将输出数据转换为 JSON 格式
 	outputDataJSON, _ := json.Marshal(map[string]interface{}{
 		"sectionsCount": len(outline.Sections),
 		"message":       fmt.Sprintf("生成 %d 个段落", len(outline.Sections)),
@@ -94,17 +102,15 @@ func (s *ArticleAgentService) agent2GenerateOutlineStream(ctx context.Context, s
 }
 
 // mergeImagesIntoContent 图文合成：根据占位符将配图插入正文
-func (s *ArticleAgentService) mergeImagesIntoContent(state *model.ArticleState) {
-	// 创建日志记录
+func (s *ArticleAgentService) mergeImagesIntoContent(state *aimodel.ArticleState) {
 	startTime := time.Now()
-	agentLog := &model.AgentLog{
+	agentLog := &aimodel.AgentLog{
 		TaskID:    state.TaskID,
 		AgentName: "agent6_merge_content",
 		StartTime: startTime,
 		Status:    "RUNNING",
 	}
 
-	// 使用 defer 确保日志一定会被保存
 	defer func() {
 		endTime := time.Now()
 		agentLog.EndTime = &endTime
@@ -113,11 +119,9 @@ func (s *ArticleAgentService) mergeImagesIntoContent(state *model.ArticleState) 
 		s.agentLogService.SaveLogAsync(agentLog)
 	}()
 
-	// 使用包含占位符的正文（Agent4 生成）
 	content := state.ContentWithPlaceholders
 	images := state.Images
 
-	// 将输入数据转换为 JSON 格式
 	inputDataJSON, _ := json.Marshal(map[string]interface{}{
 		"placeholderCount": len(images),
 		"imagesCount":      len(images),
@@ -130,7 +134,6 @@ func (s *ArticleAgentService) mergeImagesIntoContent(state *model.ArticleState) 
 	if len(images) == 0 {
 		state.FullContent = content
 		agentLog.Status = "SUCCESS"
-		// 将输出数据转换为 JSON 格式
 		outputDataJSON, _ := json.Marshal(map[string]interface{}{
 			"message": "无配图，直接使用原文",
 		})
@@ -140,15 +143,12 @@ func (s *ArticleAgentService) mergeImagesIntoContent(state *model.ArticleState) 
 	}
 
 	fullContent := content
-
-	// 遍历所有配图，根据占位符替换为实际图片
 	replacedCount := 0
 	for i, image := range images {
 		placeholderID := image.PlaceholderID
 		log.Printf("图文合成：处理图片[%d] placeholderID=%s, url=%s", i, placeholderID, image.URL)
 
 		if placeholderID != "" {
-			// 检查占位符是否存在
 			if strings.Contains(fullContent, placeholderID) {
 				imageMarkdown := fmt.Sprintf("![%s](%s)", image.Description, image.URL)
 				fullContent = strings.ReplaceAll(fullContent, placeholderID, imageMarkdown)
@@ -164,7 +164,6 @@ func (s *ArticleAgentService) mergeImagesIntoContent(state *model.ArticleState) 
 
 	state.FullContent = fullContent
 	agentLog.Status = "SUCCESS"
-	// 将输出数据转换为 JSON 格式
 	outputDataJSON, _ := json.Marshal(map[string]interface{}{
 		"replacedCount": replacedCount,
 		"message":       fmt.Sprintf("成功替换 %d 个占位符", replacedCount),

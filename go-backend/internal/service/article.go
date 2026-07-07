@@ -197,10 +197,11 @@ func (s *ArticleService) ExecutePhase1Async(taskID, topic, style string) {
 
 	// 创建状态对象
 	state := &model.ArticleState{
-		TaskID: taskID,
-		Topic:  topic,
-		Style:  style,
-		Phase:  model.PhaseTitleGenerating,
+		TaskID:    taskID,
+		Topic:     topic,
+		Style:     style,
+		Phase:     model.PhaseTitleGenerating,
+		StartTime: time.Now().UnixMilli(),
 	}
 
 	// 执行智能体1：生成标题方案（根据配置选择执行方式）
@@ -342,9 +343,10 @@ func (s *ArticleService) ExecutePhase3Async(taskID string) {
 
 	// 创建状态对象
 	state := &model.ArticleState{
-		TaskID: taskID,
-		Style:  article.Style,
-		Phase:  model.PhaseContentGenerating,
+		TaskID:    taskID,
+		Style:     article.Style,
+		Phase:     model.PhaseContentGenerating,
+		StartTime: article.CreateTime.UnixMilli(),
 	}
 
 	// 从数据库获取允许的配图方式
@@ -394,8 +396,21 @@ func (s *ArticleService) ExecutePhase3Async(taskID string) {
 		return
 	}
 
+	// 计算统计信息
+	generationDurationMs := int(time.Now().UnixMilli() - state.StartTime)
+	stats := &model.GenerationStats{
+		DurationMs:            generationDurationMs,
+		TotalPromptTokens:     state.TotalPromptTokens,
+		TotalCompletionTokens: state.TotalCompletionTokens,
+		TotalTokens:           state.TotalTokens,
+		ToolCalls:             state.ToolCalls,
+	}
+	if stats.ToolCalls == nil {
+		stats.ToolCalls = []model.AgentToolCall{}
+	}
+
 	// 保存文章到数据库
-	if err := s.saveArticle(taskID, state); err != nil {
+	if err := s.saveArticle(taskID, state, stats); err != nil {
 		log.Printf("保存文章失败, taskId=%s, error=%v", taskID, err)
 		errMsg := "保存文章失败"
 		_ = s.store.UpdateStatus(taskID, model.StatusFailed, &errMsg)
@@ -405,10 +420,11 @@ func (s *ArticleService) ExecutePhase3Async(taskID string) {
 	// 更新状态为已完成
 	_ = s.store.UpdateStatus(taskID, model.StatusCompleted, nil)
 
-	// 推送完成消息
+	// 推送完成消息（含统计信息）
 	s.sseManager.Send(taskID, map[string]interface{}{
 		"type":   common.SSEMsgAllComplete,
 		"taskId": taskID,
+		"stats":  stats,
 	})
 	s.sseManager.Complete(taskID)
 
@@ -416,7 +432,7 @@ func (s *ArticleService) ExecutePhase3Async(taskID string) {
 }
 
 // saveArticle 保存文章到数据库
-func (s *ArticleService) saveArticle(taskID string, state *model.ArticleState) error {
+func (s *ArticleService) saveArticle(taskID string, state *model.ArticleState, stats *model.GenerationStats) error {
 	article, err := s.store.GetByTaskID(taskID)
 	if err != nil {
 		return err
@@ -435,6 +451,13 @@ func (s *ArticleService) saveArticle(taskID string, state *model.ArticleState) e
 	article.FullContent = &state.FullContent
 	article.Images = &imagesStr
 	article.CompletedTime = &now
+
+	// 持久化生成统计
+	if stats != nil {
+		statsJSON, _ := json.Marshal(stats)
+		statsStr := string(statsJSON)
+		article.GenerationStats = &statsStr
+	}
 
 	return s.store.Update(article)
 }

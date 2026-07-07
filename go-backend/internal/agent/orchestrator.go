@@ -6,115 +6,174 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/tmc/langchaingo/llms"
+	"github.com/cloudwego/eino/components/model"
+
 	"github.com/yupi/ai-passage-creator/internal/agent/agents"
 	agentContext "github.com/yupi/ai-passage-creator/internal/agent/context"
 	"github.com/yupi/ai-passage-creator/internal/agent/parallel"
+	"github.com/yupi/ai-passage-creator/internal/agent/tools"
 	"github.com/yupi/ai-passage-creator/internal/common"
 	"github.com/yupi/ai-passage-creator/internal/config"
-	"github.com/yupi/ai-passage-creator/internal/model"
+	aimodel "github.com/yupi/ai-passage-creator/internal/model"
 	"github.com/yupi/ai-passage-creator/internal/service"
 )
 
 // ArticleAgentOrchestrator 文章智能体编排器
-// 使用多智能体架构编排文章生成流程，支持并行配图生成
+// 使用 eino 框架编排文章生成流程，支持并行配图生成
+// 升级后：取消了独立的 WebSearchAgent，搜索/核查/SEO 作为 ContentAgent 的 Tool
 type ArticleAgentOrchestrator struct {
 	cfg                    *config.Config
-	llm                    llms.Model
+	chatModel              model.ToolCallingChatModel
 	agentLogService        *service.AgentLogService
 	sseManager             *common.SSEManager
 	imageStrategy          *service.ImageServiceStrategy
 	titleGenerator         Agent
 	outlineGenerator       Agent
-	webSearcher            Agent
-	contentGenerator       Agent
+	contentGenerator       *agents.ContentAgentWithTool // 🔄 升级：ReAct + 3 Tools
 	imageAnalyzer          Agent
 	parallelImageGenerator Agent
 	contentMerger          Agent
+
+	// === 升级：章节并行编排 ===
+	chapterOrchestrator *ChapterOrchestrator // 章节并行编排器（Worker Pool）
+	chapterMerger       *ContentMergerAgent  // 章节内容合并器
 }
 
 // NewArticleAgentOrchestrator 创建文章智能体编排器
 func NewArticleAgentOrchestrator(
 	cfg *config.Config,
-	llm llms.Model,
+	chatModel model.ToolCallingChatModel,
 	agentLogService *service.AgentLogService,
 	sseManager *common.SSEManager,
 	imageStrategy *service.ImageServiceStrategy,
 	searchService *service.WebSearchService,
 ) *ArticleAgentOrchestrator {
+	// 创建 eino Tools
+	webSearchTool := tools.NewWebSearchTool(searchService, sseManager)
+	factCheckTool := tools.NewFactCheckTool(chatModel)
+	seoTool := tools.NewSEOTool(chatModel)
+
 	return &ArticleAgentOrchestrator{
-		cfg:                    cfg,
-		llm:                    llm,
-		agentLogService:        agentLogService,
-		sseManager:             sseManager,
-		imageStrategy:          imageStrategy,
-		titleGenerator:         agents.NewTitleGeneratorAgent(llm, agentLogService),
-		outlineGenerator:       agents.NewOutlineGeneratorAgent(llm),
-		webSearcher:            agents.NewWebSearchAgent(searchService, agentLogService, sseManager),
-		contentGenerator:       agents.NewContentGeneratorAgent(llm, agentLogService),
-		imageAnalyzer:          agents.NewImageAnalyzerAgent(llm, agentLogService),
+		cfg:             cfg,
+		chatModel:       chatModel,
+		agentLogService: agentLogService,
+		sseManager:      sseManager,
+		imageStrategy:   imageStrategy,
+		titleGenerator:  agents.NewTitleGeneratorAgent(chatModel, agentLogService),
+		outlineGenerator: agents.NewOutlineGeneratorAgent(chatModel),
+		// 🔄 升级：ContentAgentWithTool 替代原来的 ContentGeneratorAgent + WebSearchAgent
+		contentGenerator: agents.NewContentAgentWithTool(
+			chatModel, webSearchTool, factCheckTool, seoTool,
+			agentLogService, sseManager,
+		),
+		imageAnalyzer:          agents.NewImageAnalyzerAgent(chatModel, agentLogService),
 		parallelImageGenerator: parallel.NewParallelImageGenerator(imageStrategy),
 		contentMerger:          agents.NewContentMergerAgent(agentLogService),
+		// === 升级：章节并行编排 ===
+		chapterOrchestrator: NewChapterOrchestrator(
+			cfg, chatModel, agentLogService, sseManager, imageStrategy, searchService,
+		),
+		chapterMerger: NewContentMergerAgent(agentLogService),
 	}
 }
 
 // ExecutePhase1 阶段1：生成标题方案
-func (o *ArticleAgentOrchestrator) ExecutePhase1(ctx context.Context, state *model.ArticleState) error {
-	log.Printf("阶段1（多智能体编排）：开始生成标题方案, taskId=%s", state.TaskID)
+func (o *ArticleAgentOrchestrator) ExecutePhase1(ctx context.Context, state *aimodel.ArticleState) error {
+	log.Printf("阶段1（eino 编排器）：开始生成标题方案, taskId=%s", state.TaskID)
 
-	// 执行标题生成 Agent
 	if err := o.titleGenerator.Execute(ctx, state); err != nil {
 		return fmt.Errorf("title generator failed: %w", err)
 	}
 
-	// 推送完成消息
 	o.sendMessage(state.TaskID, map[string]interface{}{
 		"type":         common.SSEMsgAgent1Complete,
 		"titleOptions": state.TitleOptions,
 	})
 
-	log.Printf("阶段1（多智能体编排）：标题方案生成完成, 数量=%d", len(state.TitleOptions))
+	log.Printf("阶段1（eino 编排器）：标题方案生成完成, 数量=%d", len(state.TitleOptions))
 	return nil
 }
 
 // ExecutePhase2 阶段2：生成大纲
-func (o *ArticleAgentOrchestrator) ExecutePhase2(ctx context.Context, state *model.ArticleState, streamHandler func(string)) error {
-	log.Printf("阶段2（多智能体编排）：开始生成大纲, taskId=%s", state.TaskID)
+func (o *ArticleAgentOrchestrator) ExecutePhase2(ctx context.Context, state *aimodel.ArticleState, streamHandler func(string)) error {
+	log.Printf("阶段2（eino 编排器）：开始生成大纲, taskId=%s", state.TaskID)
 
-	// 将 streamHandler 设置到 context 中
 	ctx = agentContext.WithStreamHandler(ctx, agentContext.StreamHandler(streamHandler))
 
-	// 执行大纲生成 Agent
 	if err := o.outlineGenerator.Execute(ctx, state); err != nil {
 		return fmt.Errorf("outline generator failed: %w", err)
 	}
 
-	// 推送完成消息
 	o.sendMessage(state.TaskID, map[string]interface{}{
 		"type":    common.SSEMsgAgent2Complete,
 		"outline": state.Outline.Sections,
 	})
 
-	log.Printf("阶段2（多智能体编排）：大纲生成完成, 章节数=%d", len(state.Outline.Sections))
+	log.Printf("阶段2（eino 编排器）：大纲生成完成, 章节数=%d", len(state.Outline.Sections))
 	return nil
 }
 
 // ExecutePhase3 阶段3：生成正文+配图
-// 流程：正文生成 -> 配图需求分析 -> 并行配图生成 -> 图文合成
-func (o *ArticleAgentOrchestrator) ExecutePhase3(ctx context.Context, state *model.ArticleState, streamHandler func(string)) error {
-	log.Printf("阶段3（多智能体编排）：开始生成正文+配图, taskId=%s", state.TaskID)
+// 🔄 升级：支持章节级并行 + 边写边配图（通过配置开关控制）
+func (o *ArticleAgentOrchestrator) ExecutePhase3(ctx context.Context, state *aimodel.ArticleState, streamHandler func(string)) error {
+	log.Printf("阶段3（eino 编排器）：开始生成正文+配图, taskId=%s, 章节并行=%v",
+		state.TaskID, o.cfg.Generation.ChapterParallelEnabled)
 
-	// 将 streamHandler 设置到 context 中
 	ctx = agentContext.WithStreamHandler(ctx, agentContext.StreamHandler(streamHandler))
 
-	// 智能体（搜索）：联网搜索参考素材
-	log.Printf("联网搜索（多智能体编排）：开始搜索参考素材, taskId=%s", state.TaskID)
-	if err := o.webSearcher.Execute(ctx, state); err != nil {
-		log.Printf("联网搜索失败（不中断流程）: %v", err)
+	// 判断是否使用章节并行模式
+	if o.cfg.Generation.ChapterParallelEnabled && len(state.Outline.Sections) > 1 {
+		return o.executePhase3Parallel(ctx, state)
 	}
 
-	// 智能体3：生成正文（流式）
-	log.Printf("智能体3（多智能体编排）：开始生成正文, taskId=%s", state.TaskID)
+	// === 降级：传统串行模式（保持向后兼容）===
+	return o.executePhase3Serial(ctx, state, streamHandler)
+}
+
+// executePhase3Parallel 章节并行模式
+func (o *ArticleAgentOrchestrator) executePhase3Parallel(ctx context.Context, state *aimodel.ArticleState) error {
+	log.Printf("阶段3（并行编排器）：开始章节并行生成, taskId=%s, 章节数=%d",
+		state.TaskID, len(state.Outline.Sections))
+
+	// 通知前端进入章节并行生成阶段
+	o.sendMessage(state.TaskID, map[string]interface{}{
+		"type":          common.SSEMsgChapterPhaseStart,
+		"totalChapters": len(state.Outline.Sections),
+		"sections":      state.Outline.Sections,
+	})
+
+	// Step 1: 章节并行编排（写正文 + 配图分析 + 配图生成）
+	if err := o.chapterOrchestrator.Execute(ctx, state); err != nil {
+		return fmt.Errorf("chapter orchestrator failed: %w", err)
+	}
+
+	// 通知前端所有章节文字+配图完成
+	o.sendMessage(state.TaskID, map[string]interface{}{
+		"type": common.SSEMsgAllChaptersDone,
+	})
+
+	// Step 2: 合并所有章节
+	log.Printf("开始合并章节内容, taskId=%s", state.TaskID)
+	if err := o.chapterMerger.Execute(ctx, state); err != nil {
+		return fmt.Errorf("content merger failed: %w", err)
+	}
+
+	o.sendMessage(state.TaskID, map[string]interface{}{
+		"type":        common.SSEMsgMergeComplete,
+		"fullContent": state.FullContent,
+	})
+
+	log.Printf("阶段3（并行编排器）：所有阶段完成, 正文长度=%d, 图片数=%d",
+		len(state.FullContent), len(state.Images))
+	return nil
+}
+
+// executePhase3Serial 传统串行模式（保持向后兼容）
+func (o *ArticleAgentOrchestrator) executePhase3Serial(ctx context.Context, state *aimodel.ArticleState, streamHandler func(string)) error {
+	log.Printf("阶段3（串行模式）：开始生成正文+配图, taskId=%s", state.TaskID)
+
+	// 🔄 升级：ContentAgent 内部集成搜索/核查/SEO Tool（ReAct 自主调用）
+	log.Printf("智能体3（eino 编排器）：开始生成正文（ReAct + 3 Tools）, taskId=%s", state.TaskID)
 	if err := o.contentGenerator.Execute(ctx, state); err != nil {
 		return fmt.Errorf("content generator failed: %w", err)
 	}
@@ -123,7 +182,7 @@ func (o *ArticleAgentOrchestrator) ExecutePhase3(ctx context.Context, state *mod
 	})
 
 	// 智能体4：分析配图需求
-	log.Printf("智能体4（多智能体编排）：开始分析配图需求, taskId=%s", state.TaskID)
+	log.Printf("智能体4（eino 编排器）：开始分析配图需求, taskId=%s", state.TaskID)
 	if err := o.imageAnalyzer.Execute(ctx, state); err != nil {
 		return fmt.Errorf("image analyzer failed: %w", err)
 	}
@@ -133,7 +192,7 @@ func (o *ArticleAgentOrchestrator) ExecutePhase3(ctx context.Context, state *mod
 	})
 
 	// 智能体5：并行生成配图
-	log.Printf("智能体5（多智能体编排）：开始并行生成配图, taskId=%s", state.TaskID)
+	log.Printf("智能体5（eino 编排器）：开始并行生成配图, taskId=%s", state.TaskID)
 	if err := o.parallelImageGenerator.Execute(ctx, state); err != nil {
 		return fmt.Errorf("parallel image generator failed: %w", err)
 	}
@@ -143,7 +202,7 @@ func (o *ArticleAgentOrchestrator) ExecutePhase3(ctx context.Context, state *mod
 	})
 
 	// 图文合成
-	log.Printf("开始图文合成（多智能体编排）, taskId=%s", state.TaskID)
+	log.Printf("开始图文合成（eino 编排器）, taskId=%s", state.TaskID)
 	if err := o.contentMerger.Execute(ctx, state); err != nil {
 		return fmt.Errorf("content merger failed: %w", err)
 	}
@@ -152,25 +211,21 @@ func (o *ArticleAgentOrchestrator) ExecutePhase3(ctx context.Context, state *mod
 		"fullContent": state.FullContent,
 	})
 
-	log.Printf("阶段3（多智能体编排）：正文+配图生成完成, 正文长度=%d, 图片数=%d",
+	log.Printf("阶段3（串行模式）：正文+配图生成完成, 正文长度=%d, 图片数=%d",
 		len(state.FullContent), len(state.Images))
 	return nil
 }
 
 // sendMessage 发送 SSE 消息
 func (o *ArticleAgentOrchestrator) sendMessage(taskID string, data interface{}) {
-	// 将数据转换为 JSON 字符串（如果需要）
 	switch v := data.(type) {
 	case map[string]interface{}:
-		// 已经是 map，直接发送
 		o.sseManager.Send(taskID, v)
 	case string:
-		// 如果是字符串，尝试解析为 JSON
 		var jsonData map[string]interface{}
 		if err := json.Unmarshal([]byte(v), &jsonData); err == nil {
 			o.sseManager.Send(taskID, jsonData)
 		} else {
-			// 如果解析失败，包装为简单消息
 			o.sseManager.Send(taskID, map[string]interface{}{"message": v})
 		}
 	default:

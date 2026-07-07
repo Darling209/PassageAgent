@@ -7,31 +7,32 @@ import (
 	"log"
 	"strings"
 
-	"github.com/tmc/langchaingo/llms"
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
+
 	agentContext "github.com/yupi/ai-passage-creator/internal/agent/context"
 	"github.com/yupi/ai-passage-creator/internal/common"
-	"github.com/yupi/ai-passage-creator/internal/model"
+	aimodel "github.com/yupi/ai-passage-creator/internal/model"
 )
 
 // OutlineGeneratorAgent 大纲生成 Agent
 // 根据标题生成文章大纲（支持流式输出）
 type OutlineGeneratorAgent struct {
-	llm llms.Model
+	chatModel model.ToolCallingChatModel
 }
 
 // NewOutlineGeneratorAgent 创建大纲生成 Agent
-func NewOutlineGeneratorAgent(llm llms.Model) *OutlineGeneratorAgent {
+func NewOutlineGeneratorAgent(chatModel model.ToolCallingChatModel) *OutlineGeneratorAgent {
 	return &OutlineGeneratorAgent{
-		llm: llm,
+		chatModel: chatModel,
 	}
 }
 
-// Execute 执行大纲生成任务（流式输出）
-func (a *OutlineGeneratorAgent) Execute(ctx context.Context, state *model.ArticleState) error {
+// Execute 执行大纲生成任务（流式输出，使用 eino Stream）
+func (a *OutlineGeneratorAgent) Execute(ctx context.Context, state *aimodel.ArticleState) error {
 	log.Printf("OutlineGeneratorAgent 开始执行: mainTitle=%s, subTitle=%s",
 		state.Title.MainTitle, state.Title.SubTitle)
 
-	// 构建用户描述部分
 	descriptionSection := ""
 	if state.UserDescription != "" {
 		descriptionSection = strings.ReplaceAll(
@@ -41,23 +42,19 @@ func (a *OutlineGeneratorAgent) Execute(ctx context.Context, state *model.Articl
 		)
 	}
 
-	// 构建 prompt
 	prompt := strings.ReplaceAll(common.Agent2OutlinePrompt, "{mainTitle}", state.Title.MainTitle)
 	prompt = strings.ReplaceAll(prompt, "{subTitle}", state.Title.SubTitle)
 	prompt = strings.ReplaceAll(prompt, "{descriptionSection}", descriptionSection)
 	prompt += a.getStylePrompt(state.Style)
 
-	// 获取流式处理器
 	streamHandler := agentContext.GetStreamHandler(ctx)
 
-	// 调用 LLM（流式输出）
 	content, err := a.callLLMWithStreaming(ctx, prompt, streamHandler)
 	if err != nil {
 		return err
 	}
 
-	// 解析结果
-	var outlineResult model.OutlineResult
+	var outlineResult aimodel.OutlineResult
 	if err := json.Unmarshal([]byte(content), &outlineResult); err != nil {
 		log.Printf("OutlineGeneratorAgent：大纲解析失败, content=%s", content)
 		return fmt.Errorf("parse outline failed: %w", err)
@@ -68,28 +65,29 @@ func (a *OutlineGeneratorAgent) Execute(ctx context.Context, state *model.Articl
 	return nil
 }
 
-// callLLMWithStreaming 调用 LLM（流式输出）
+// callLLMWithStreaming 调用 LLM（流式输出，使用 eino Stream）
 func (a *OutlineGeneratorAgent) callLLMWithStreaming(ctx context.Context, prompt string, streamHandler agentContext.StreamHandler) (string, error) {
-	var contentBuilder strings.Builder
+	streamReader, err := a.chatModel.Stream(ctx, []*schema.Message{
+		schema.UserMessage(prompt),
+	})
+	if err != nil {
+		log.Printf("OutlineGeneratorAgent：流式调用失败, error=%v", err)
+		return "", fmt.Errorf("streaming LLM call failed: %w", err)
+	}
 
-	// 流式生成
-	_, err := a.llm.GenerateContent(ctx, []llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeHuman, prompt),
-	}, llms.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
-		text := string(chunk)
+	var contentBuilder strings.Builder
+	for {
+		chunk, err := streamReader.Recv()
+		if err != nil {
+			break // io.EOF or error
+		}
+		text := chunk.Content
 		contentBuilder.WriteString(text)
 
-		// 推送流式内容（带前缀）
 		if streamHandler != nil {
 			message := fmt.Sprintf("%s%s", common.SSEMsgAgent2Streaming+":", text)
 			streamHandler(message)
 		}
-		return nil
-	}))
-
-	if err != nil {
-		log.Printf("OutlineGeneratorAgent：流式调用失败, error=%v", err)
-		return "", fmt.Errorf("streaming LLM call failed: %w", err)
 	}
 
 	return contentBuilder.String(), nil

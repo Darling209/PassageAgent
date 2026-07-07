@@ -8,50 +8,62 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tmc/langchaingo/llms"
-	"github.com/tmc/langchaingo/llms/openai"
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
+	eino_openai "github.com/cloudwego/eino-ext/components/model/openai"
+
 	"github.com/yupi/ai-passage-creator/internal/common"
 	"github.com/yupi/ai-passage-creator/internal/config"
-	"github.com/yupi/ai-passage-creator/internal/model"
+	aimodel "github.com/yupi/ai-passage-creator/internal/model"
 )
 
 // ArticleAgentService 文章智能体编排服务
 type ArticleAgentService struct {
-	llm             llms.Model
-	imageStrategy   *ImageServiceStrategy
-	agentLogService *AgentLogService
-	sseManager      *common.SSEManager
+	chatModel        model.ToolCallingChatModel
+	imageStrategy    *ImageServiceStrategy
+	agentLogService  *AgentLogService
+	sseManager       *common.SSEManager
 	webSearchService *WebSearchService
 }
 
 // NewArticleAgentService 创建文章智能体服务
-// 使用 LangChainGo OpenAI 客户端连接 DashScope（OpenAI 兼容）
+// 使用 eino OpenAI 客户端连接 DashScope（OpenAI 兼容）
 func NewArticleAgentService(cfg *config.Config, imageStrategy *ImageServiceStrategy, agentLogService *AgentLogService, sseManager *common.SSEManager, webSearchService *WebSearchService) (*ArticleAgentService, error) {
 	baseURL := "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
-	// 添加调试日志
-	log.Printf("初始化 DashScope 客户端: BaseURL=%s, Model=%s, APIKey=%s...",
+	log.Printf("初始化 eino ChatModel (DashScope): BaseURL=%s, Model=%s, APIKey=%s...",
 		baseURL, cfg.AI.DashScope.Model, maskAPIKey(cfg.AI.DashScope.APIKey))
 
-	llm, err := openai.New(
-		openai.WithToken(cfg.AI.DashScope.APIKey),
-		openai.WithModel(cfg.AI.DashScope.Model),
-		openai.WithBaseURL(baseURL),
-	)
+	chatModel, err := eino_openai.NewChatModel(context.Background(), &eino_openai.ChatModelConfig{
+		BaseURL: baseURL,
+		Model:   cfg.AI.DashScope.Model,
+		APIKey:  cfg.AI.DashScope.APIKey,
+	})
 	if err != nil {
-		log.Printf("创建 DashScope 客户端失败: %v", err)
-		return nil, fmt.Errorf("create dashscope client: %w", err)
+		log.Printf("创建 eino ChatModel 失败: %v", err)
+		return nil, fmt.Errorf("create eino chat model: %w", err)
 	}
 
-	log.Printf("DashScope 客户端初始化成功")
+	log.Printf("eino ChatModel 初始化成功")
 
 	return &ArticleAgentService{
-		llm:              llm,
+		chatModel:        chatModel,
 		imageStrategy:    imageStrategy,
 		agentLogService:  agentLogService,
 		sseManager:       sseManager,
 		webSearchService: webSearchService,
 	}, nil
+}
+
+// GetChatModel 获取 eino ChatModel 实例（用于共享给 Orchestrator）
+func (s *ArticleAgentService) GetChatModel() model.ToolCallingChatModel {
+	return s.chatModel
+}
+
+// GetLLM 获取 LLM 实例（兼容旧接口，返回 nil）
+// 新代码应使用 GetChatModel()
+func (s *ArticleAgentService) GetLLM() interface{} {
+	return s.chatModel
 }
 
 // maskAPIKey 遮蔽 API Key 用于日志
@@ -62,13 +74,8 @@ func maskAPIKey(key string) string {
 	return key[:10] + "***"
 }
 
-// GetLLM 获取 LLM 实例（用于共享给 Orchestrator）
-func (s *ArticleAgentService) GetLLM() llms.Model {
-	return s.llm
-}
-
 // Execute 执行完整的文章生成流程（保留用于旧版本兼容）
-func (s *ArticleAgentService) Execute(ctx context.Context, state *model.ArticleState) error {
+func (s *ArticleAgentService) Execute(ctx context.Context, state *aimodel.ArticleState) error {
 	// 智能体1：生成标题
 	log.Printf("智能体1：开始生成标题, taskId=%s", state.TaskID)
 	if err := s.agent1GenerateTitle(ctx, state); err != nil {
@@ -133,22 +140,32 @@ func (s *ArticleAgentService) Execute(ctx context.Context, state *model.ArticleS
 	return nil
 }
 
-// agent1GenerateTitle 智能体1：生成标题
-func (s *ArticleAgentService) agent1GenerateTitle(ctx context.Context, state *model.ArticleState) error {
+// agent1GenerateTitle 智能体1：生成标题（使用 eino）
+func (s *ArticleAgentService) agent1GenerateTitle(ctx context.Context, state *aimodel.ArticleState) error {
 	prompt := strings.ReplaceAll(common.Agent1TitlePrompt, "{topic}", state.Topic)
 
 	log.Printf("智能体1：发送请求到 LLM, promptLength=%d", len(prompt))
 
-	content, err := llms.GenerateFromSinglePrompt(ctx, s.llm, prompt)
+	msg, err := s.chatModel.Generate(ctx, []*schema.Message{
+		schema.UserMessage(prompt),
+	})
 	if err != nil {
 		log.Printf("智能体1：LLM 调用失败, error=%v", err)
 		return fmt.Errorf("LLM call failed: %w", err)
 	}
 
+	// 采集 Token 用量
+	if msg != nil && msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
+		state.AddTokenUsage(msg.ResponseMeta.Usage.PromptTokens,
+			msg.ResponseMeta.Usage.CompletionTokens,
+			msg.ResponseMeta.Usage.TotalTokens)
+	}
+
+	content := msg.Content
 	log.Printf("智能体1：收到响应, contentLength=%d, content preview=%s...",
 		len(content), truncateString(content, 100))
 
-	var title model.TitleResult
+	var title aimodel.TitleResult
 	if err := json.Unmarshal([]byte(content), &title); err != nil {
 		log.Printf("智能体1：标题解析失败, content=%s", content)
 		return fmt.Errorf("parse title failed: %w", err)
@@ -167,29 +184,8 @@ func truncateString(s string, maxLen int) string {
 	return s[:maxLen]
 }
 
-// agent2GenerateOutline 智能体2：生成大纲
-func (s *ArticleAgentService) agent2GenerateOutline(ctx context.Context, state *model.ArticleState) error {
-	prompt := strings.ReplaceAll(common.Agent2OutlinePrompt, "{mainTitle}", state.Title.MainTitle)
-	prompt = strings.ReplaceAll(prompt, "{subTitle}", state.Title.SubTitle)
-
-	content, err := llms.GenerateFromSinglePrompt(ctx, s.llm, prompt)
-	if err != nil {
-		return err
-	}
-
-	var outline model.OutlineResult
-	if err := json.Unmarshal([]byte(content), &outline); err != nil {
-		log.Printf("智能体2：大纲解析失败, content=%s", content)
-		return fmt.Errorf("parse outline failed: %w", err)
-	}
-
-	state.Outline = &outline
-	log.Printf("智能体2：大纲生成成功, sections=%d", len(outline.Sections))
-	return nil
-}
-
 // executeWebSearch 执行联网搜索（搜索失败不中断流程）
-func (s *ArticleAgentService) executeWebSearch(ctx context.Context, state *model.ArticleState) {
+func (s *ArticleAgentService) executeWebSearch(ctx context.Context, state *aimodel.ArticleState) {
 	if s.webSearchService == nil || !s.webSearchService.IsAvailable() {
 		log.Printf("联网搜索服务未配置，跳过")
 		return
@@ -197,13 +193,11 @@ func (s *ArticleAgentService) executeWebSearch(ctx context.Context, state *model
 
 	log.Printf("开始联网搜索参考素材, taskId=%s", state.TaskID)
 
-	// 推送搜索开始消息
 	s.sseManager.Send(state.TaskID, map[string]interface{}{
 		"type":    common.SSEMsgSearchStreaming,
 		"message": "正在搜索相关话题...",
 	})
 
-	// 构建搜索查询
 	var queries []string
 	if state.Topic != "" {
 		queries = append(queries, state.Topic+" 最新案例 数据")
@@ -233,7 +227,6 @@ func (s *ArticleAgentService) executeWebSearch(ctx context.Context, state *model
 
 	state.SearchResults = results
 
-	// 推送搜索完成消息
 	s.sseManager.Send(state.TaskID, map[string]interface{}{
 		"type":         common.SSEMsgSearchComplete,
 		"resultsCount": len(results),
@@ -242,18 +235,16 @@ func (s *ArticleAgentService) executeWebSearch(ctx context.Context, state *model
 	log.Printf("联网搜索完成, results=%d", len(results))
 }
 
-// agent3GenerateContent 智能体3：生成正文（流式）
-func (s *ArticleAgentService) agent3GenerateContent(ctx context.Context, state *model.ArticleState) error {
-	// 创建日志记录
+// agent3GenerateContent 智能体3：生成正文（流式，使用 eino Stream）
+func (s *ArticleAgentService) agent3GenerateContent(ctx context.Context, state *aimodel.ArticleState) error {
 	startTime := time.Now()
-	agentLog := &model.AgentLog{
+	agentLog := &aimodel.AgentLog{
 		TaskID:    state.TaskID,
 		AgentName: "agent3_generate_content",
 		StartTime: startTime,
 		Status:    "RUNNING",
 	}
 
-	// 使用 defer 确保日志一定会被保存
 	defer func() {
 		endTime := time.Now()
 		agentLog.EndTime = &endTime
@@ -269,33 +260,44 @@ func (s *ArticleAgentService) agent3GenerateContent(ctx context.Context, state *
 	prompt = strings.ReplaceAll(prompt, "{searchResultsSection}", s.buildSearchResultsSection(state.SearchResults))
 	agentLog.Prompt = &prompt
 
-	var contentBuilder strings.Builder
-
-	// 流式生成
-	_, err := s.llm.GenerateContent(ctx, []llms.MessageContent{
-		llms.TextParts(llms.ChatMessageTypeHuman, prompt),
-	}, llms.WithStreamingFunc(func(ctx context.Context, chunk []byte) error {
-		text := string(chunk)
-		contentBuilder.WriteString(text)
-
-		// 推送流式内容
-		s.sendMessage(state.TaskID, map[string]interface{}{
-			"type":    common.SSEMsgAgent3Streaming,
-			"content": text,
-		})
-		return nil
-	}))
-
+	// 使用 eino Stream API 进行流式生成
+	streamReader, err := s.chatModel.Stream(ctx, []*schema.Message{
+		schema.UserMessage(prompt),
+	})
 	if err != nil {
 		agentLog.Status = "FAILED"
 		errMsg := err.Error()
 		agentLog.ErrorMessage = &errMsg
-		return err
+		return fmt.Errorf("stream LLM call failed: %w", err)
+	}
+
+	var contentBuilder strings.Builder
+	var lastChunk *schema.Message
+	for {
+		chunk, err := streamReader.Recv()
+		if err != nil {
+			// io.EOF indicates end of stream
+			break
+		}
+		text := chunk.Content
+		contentBuilder.WriteString(text)
+		lastChunk = chunk
+
+		s.sendMessage(state.TaskID, map[string]interface{}{
+			"type":    common.SSEMsgAgent3Streaming,
+			"content": text,
+		})
+	}
+
+		// 采集 Token 用量（流式最后一个 chunk 通常包含 usage）
+	if lastChunk != nil && lastChunk.ResponseMeta != nil && lastChunk.ResponseMeta.Usage != nil {
+		state.AddTokenUsage(lastChunk.ResponseMeta.Usage.PromptTokens,
+			lastChunk.ResponseMeta.Usage.CompletionTokens,
+			lastChunk.ResponseMeta.Usage.TotalTokens)
 	}
 
 	state.Content = contentBuilder.String()
 	agentLog.Status = "SUCCESS"
-	// 将输出数据转换为 JSON 格式
 	outputDataJSON, _ := json.Marshal(map[string]interface{}{
 		"contentLength": len(state.Content),
 		"message":       fmt.Sprintf("正文长度: %d 字符", len(state.Content)),
@@ -306,18 +308,16 @@ func (s *ArticleAgentService) agent3GenerateContent(ctx context.Context, state *
 	return nil
 }
 
-// agent4AnalyzeImageRequirements 智能体4：分析配图需求（占位符方案）
-func (s *ArticleAgentService) agent4AnalyzeImageRequirements(ctx context.Context, state *model.ArticleState) error {
-	// 创建日志记录
+// agent4AnalyzeImageRequirements 智能体4：分析配图需求（使用 eino）
+func (s *ArticleAgentService) agent4AnalyzeImageRequirements(ctx context.Context, state *aimodel.ArticleState) error {
 	startTime := time.Now()
-	agentLog := &model.AgentLog{
+	agentLog := &aimodel.AgentLog{
 		TaskID:    state.TaskID,
 		AgentName: "agent4_analyze_image_requirements",
 		StartTime: startTime,
 		Status:    "RUNNING",
 	}
 
-	// 使用 defer 确保日志一定会被保存
 	defer func() {
 		endTime := time.Now()
 		agentLog.EndTime = &endTime
@@ -326,10 +326,7 @@ func (s *ArticleAgentService) agent4AnalyzeImageRequirements(ctx context.Context
 		s.agentLogService.SaveLogAsync(agentLog)
 	}()
 
-	// 构建可用配图方式说明
 	availableMethods := s.buildAvailableMethodsDescription(state.EnabledImageMethods)
-
-	// 构建各配图方式的详细使用指南
 	methodUsageGuide := s.buildMethodUsageGuide(state.EnabledImageMethods)
 
 	prompt := strings.ReplaceAll(common.Agent4ImageRequirementsPrompt, "{mainTitle}", state.Title.MainTitle)
@@ -338,7 +335,9 @@ func (s *ArticleAgentService) agent4AnalyzeImageRequirements(ctx context.Context
 	prompt = strings.ReplaceAll(prompt, "{methodUsageGuide}", methodUsageGuide)
 	agentLog.Prompt = &prompt
 
-	content, err := llms.GenerateFromSinglePrompt(ctx, s.llm, prompt)
+	msg, err := s.chatModel.Generate(ctx, []*schema.Message{
+		schema.UserMessage(prompt),
+	})
 	if err != nil {
 		agentLog.Status = "FAILED"
 		errMsg := err.Error()
@@ -346,10 +345,19 @@ func (s *ArticleAgentService) agent4AnalyzeImageRequirements(ctx context.Context
 		return err
 	}
 
+	// 采集 Token 用量
+	if msg != nil && msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
+		state.AddTokenUsage(msg.ResponseMeta.Usage.PromptTokens,
+			msg.ResponseMeta.Usage.CompletionTokens,
+			msg.ResponseMeta.Usage.TotalTokens)
+	}
+
+	content := msg.Content
+
 	// 解析包含占位符的结果
 	var result struct {
-		ContentWithPlaceholders string                   `json:"contentWithPlaceholders"`
-		ImageRequirements       []model.ImageRequirement `json:"imageRequirements"`
+		ContentWithPlaceholders string                       `json:"contentWithPlaceholders"`
+		ImageRequirements       []aimodel.ImageRequirement `json:"imageRequirements"`
 	}
 	if err := json.Unmarshal([]byte(content), &result); err != nil {
 		log.Printf("智能体4：配图需求解析失败, content=%s", content)
@@ -359,15 +367,11 @@ func (s *ArticleAgentService) agent4AnalyzeImageRequirements(ctx context.Context
 		return fmt.Errorf("parse image requirements failed: %w", err)
 	}
 
-	// 更新正文为包含占位符的版本
 	state.ContentWithPlaceholders = result.ContentWithPlaceholders
-
-	// 验证并过滤配图需求
 	validatedRequirements := s.validateAndFilterImageRequirements(result.ImageRequirements, state.EnabledImageMethods)
 	state.ImageRequirements = validatedRequirements
 
 	agentLog.Status = "SUCCESS"
-	// 将输出数据转换为 JSON 格式
 	outputDataJSON, _ := json.Marshal(map[string]interface{}{
 		"requirementsCount": len(validatedRequirements),
 		"message":           fmt.Sprintf("分析出 %d 个配图需求", len(validatedRequirements)),
@@ -375,31 +379,27 @@ func (s *ArticleAgentService) agent4AnalyzeImageRequirements(ctx context.Context
 	outputDataStr := string(outputDataJSON)
 	agentLog.OutputData = &outputDataStr
 
-	log.Printf("智能体4：配图需求分析成功, count=%d, validated=%d, 已在正文中插入占位符",
+	log.Printf("智能体4：配图需求分析成功, count=%d, validated=%d",
 		len(result.ImageRequirements), len(validatedRequirements))
-	log.Printf("智能体4：ContentWithPlaceholders长度=%d, 前100字符=%s",
-		len(state.ContentWithPlaceholders), truncateString(state.ContentWithPlaceholders, 100))
-
-	// 打印配图需求的占位符信息
-	for i, req := range validatedRequirements {
-		log.Printf("智能体4：配图需求[%d] position=%d, placeholderId=%s", i, req.Position, req.PlaceholderID)
-	}
 
 	return nil
 }
 
+// sendMessage 发送 SSE 消息
+func (s *ArticleAgentService) sendMessage(taskID string, data interface{}) {
+	s.sseManager.Send(taskID, data)
+}
+
 // agent5GenerateImages 智能体5：生成配图（使用策略模式）
-func (s *ArticleAgentService) agent5GenerateImages(ctx context.Context, state *model.ArticleState) error {
-	// 创建日志记录
+func (s *ArticleAgentService) agent5GenerateImages(ctx context.Context, state *aimodel.ArticleState) error {
 	startTime := time.Now()
-	agentLog := &model.AgentLog{
+	agentLog := &aimodel.AgentLog{
 		TaskID:    state.TaskID,
 		AgentName: "agent5_generate_images",
 		StartTime: startTime,
 		Status:    "RUNNING",
 	}
 
-	// 使用 defer 确保日志一定会被保存
 	defer func() {
 		endTime := time.Now()
 		agentLog.EndTime = &endTime
@@ -408,70 +408,59 @@ func (s *ArticleAgentService) agent5GenerateImages(ctx context.Context, state *m
 		s.agentLogService.SaveLogAsync(agentLog)
 	}()
 
-	// 将输入数据转换为 JSON 格式
 	inputDataJSON, _ := json.Marshal(map[string]interface{}{
 		"requirementsCount": len(state.ImageRequirements),
-		"message":           fmt.Sprintf("需要生成 %d 张配图", len(state.ImageRequirements)),
 	})
 	inputDataStr := string(inputDataJSON)
 	agentLog.InputData = &inputDataStr
 
-	var imageResults []model.ImageResult
+	var imageResults []aimodel.ImageResult
 
 	for _, req := range state.ImageRequirements {
 		imageSource := req.ImageSource
-		log.Printf("智能体5：开始获取配图, position=%d, imageSource=%s, keywords=%s, prompt=%s",
-			req.Position, imageSource, req.Keywords, truncateString(req.Prompt, 50))
+		log.Printf("智能体5：开始获取配图, position=%d, imageSource=%s, keywords=%s",
+			req.Position, imageSource, req.Keywords)
 
-		// 构建图片请求对象
-		imageRequest := &model.ImageRequest{
+		imageRequest := &aimodel.ImageRequest{
 			Keywords: req.Keywords,
 			Prompt:   req.Prompt,
 			Position: req.Position,
 			Type:     req.Type,
 		}
 
-		// 使用策略模式获取图片并统一上传到 COS
 		result, err := s.imageStrategy.GetImageAndUpload(imageSource, imageRequest)
 		if err != nil {
 			log.Printf("智能体5：获取图片失败, position=%d, error=%v", req.Position, err)
-			// 继续处理下一张图片，不中断流程
 			continue
 		}
 
 		cosURL := result.URL
 		method := result.Method
 
-		// 创建配图结果（URL 已经是 COS 地址）
 		imageResult := s.buildImageResult(&req, cosURL, method)
 		imageResults = append(imageResults, imageResult)
 
-		// 推送单张配图完成
 		s.sendMessage(state.TaskID, map[string]interface{}{
 			"type":  common.SSEMsgImageComplete,
 			"image": imageResult,
 		})
 
-		log.Printf("智能体5：配图获取并上传成功, position=%d, method=%s, cosUrl=%s",
-			req.Position, method, cosURL)
+		log.Printf("智能体5：配图获取并上传成功, position=%d, method=%s", req.Position, method)
 	}
 
 	state.Images = imageResults
 	agentLog.Status = "SUCCESS"
-	// 将输出数据转换为 JSON 格式
 	outputDataJSON, _ := json.Marshal(map[string]interface{}{
 		"imagesCount": len(imageResults),
-		"message":     fmt.Sprintf("成功生成 %d 张配图", len(imageResults)),
 	})
 	outputDataStr := string(outputDataJSON)
 	agentLog.OutputData = &outputDataStr
-	log.Printf("智能体5：所有配图生成并上传完成, count=%d", len(imageResults))
 	return nil
 }
 
 // buildImageResult 构建配图结果对象
-func (s *ArticleAgentService) buildImageResult(req *model.ImageRequirement, cosURL, method string) model.ImageResult {
-	return model.ImageResult{
+func (s *ArticleAgentService) buildImageResult(req *aimodel.ImageRequirement, cosURL, method string) aimodel.ImageResult {
+	return aimodel.ImageResult{
 		Position:      req.Position,
 		URL:           cosURL,
 		Method:        method,
@@ -482,18 +471,11 @@ func (s *ArticleAgentService) buildImageResult(req *model.ImageRequirement, cosU
 	}
 }
 
-// sendMessage 发送 SSE 消息
-func (s *ArticleAgentService) sendMessage(taskID string, data interface{}) {
-	s.sseManager.Send(taskID, data)
-}
-
 // buildAvailableMethodsDescription 构建可用配图方式说明
 func (s *ArticleAgentService) buildAvailableMethodsDescription(enabledMethods []string) string {
-	// 如果为空，表示支持所有方式
 	methods := enabledMethods
 	if len(methods) == 0 {
 		methods = common.GetAllMethods()
-		// 移除 PICSUM（降级方案不展示）
 		filteredMethods := []string{}
 		for _, m := range methods {
 			if !common.IsFallback(m) {
@@ -514,7 +496,6 @@ func (s *ArticleAgentService) buildAvailableMethodsDescription(enabledMethods []
 
 // buildMethodUsageGuide 构建各配图方式的详细使用指南
 func (s *ArticleAgentService) buildMethodUsageGuide(enabledMethods []string) string {
-	// 如果为空，表示支持所有方式
 	methods := enabledMethods
 	if len(methods) == 0 {
 		methods = common.GetAllMethods()
@@ -524,7 +505,7 @@ func (s *ArticleAgentService) buildMethodUsageGuide(enabledMethods []string) str
 
 	for _, method := range methods {
 		if common.IsFallback(method) {
-			continue // 降级方案不展示
+			continue
 		}
 
 		switch method {
@@ -532,7 +513,7 @@ func (s *ArticleAgentService) buildMethodUsageGuide(enabledMethods []string) str
 			guide.WriteString("- PEXELS: 适合真实场景、产品照片、人物照片、自然风景等写实图片\n")
 			guide.WriteString("  使用方式：提供英文搜索关键词(keywords)，要准确、具体\n\n")
 		case common.ImageMethodNanoBanana:
-			guide.WriteString("- NANO_BANANA: 适合创意插画、信息图表、需要文字渲染、抽象概念、艺术风格等 AI 生成图片\n")
+			guide.WriteString("- NANO_BANANA: 适合创意插画、信息图表、抽象概念、艺术风格等 AI 生成图片（qwen-image-2.0）\n")
 			guide.WriteString("  使用方式：提供详细的英文生图提示词(prompt)，描述场景、风格、细节\n\n")
 		case common.ImageMethodMermaid:
 			guide.WriteString("- MERMAID: 适合流程图、架构图、时序图、关系图、甘特图等结构化图表\n")
@@ -555,33 +536,26 @@ func (s *ArticleAgentService) buildMethodUsageGuide(enabledMethods []string) str
 }
 
 // validateAndFilterImageRequirements 验证并过滤配图需求
-// 确保所有 imageSource 都在允许列表中
-func (s *ArticleAgentService) validateAndFilterImageRequirements(requirements []model.ImageRequirement, enabledMethods []string) []model.ImageRequirement {
-	// 如果 enabledMethods 为空，表示支持所有方式，不需要过滤
+func (s *ArticleAgentService) validateAndFilterImageRequirements(requirements []aimodel.ImageRequirement, enabledMethods []string) []aimodel.ImageRequirement {
 	if len(enabledMethods) == 0 {
 		return requirements
 	}
 
-	// 创建允许的方式集合
 	allowedSet := make(map[string]bool)
 	for _, method := range enabledMethods {
 		allowedSet[method] = true
 	}
 
-	// 验证并过滤配图需求
-	var validated []model.ImageRequirement
+	var validated []aimodel.ImageRequirement
 	for _, req := range requirements {
 		imageSource := req.ImageSource
 
-		// 验证 imageSource 是否在允许列表中
 		if allowedSet[imageSource] {
 			validated = append(validated, req)
-			log.Printf("配图需求验证通过, position=%d, imageSource=%s", req.Position, imageSource)
 		} else {
 			log.Printf("配图需求不符合限制被过滤, position=%d, imageSource=%s, enabledMethods=%v",
 				req.Position, imageSource, enabledMethods)
 
-			// 尝试替换为允许的方式（优先使用第一个允许的方式）
 			if len(enabledMethods) > 0 {
 				fallbackSource := enabledMethods[0]
 				req.ImageSource = fallbackSource
@@ -596,10 +570,9 @@ func (s *ArticleAgentService) validateAndFilterImageRequirements(requirements []
 }
 
 // ExecutePhase1 阶段1：生成标题方案
-func (s *ArticleAgentService) ExecutePhase1(ctx context.Context, state *model.ArticleState) error {
+func (s *ArticleAgentService) ExecutePhase1(ctx context.Context, state *aimodel.ArticleState) error {
 	log.Printf("阶段1：开始生成标题方案, taskId=%s", state.TaskID)
 
-	// 智能体1：生成标题方案
 	if err := s.agent1GenerateTitleOptions(ctx, state); err != nil {
 		return fmt.Errorf("agent1 failed: %w", err)
 	}
@@ -613,10 +586,9 @@ func (s *ArticleAgentService) ExecutePhase1(ctx context.Context, state *model.Ar
 }
 
 // ExecutePhase2 阶段2：生成大纲
-func (s *ArticleAgentService) ExecutePhase2(ctx context.Context, state *model.ArticleState) error {
+func (s *ArticleAgentService) ExecutePhase2(ctx context.Context, state *aimodel.ArticleState) error {
 	log.Printf("阶段2：开始生成大纲, taskId=%s", state.TaskID)
 
-	// 智能体2：生成大纲（流式）
 	if err := s.agent2GenerateOutlineStream(ctx, state); err != nil {
 		return fmt.Errorf("agent2 failed: %w", err)
 	}
@@ -630,13 +602,11 @@ func (s *ArticleAgentService) ExecutePhase2(ctx context.Context, state *model.Ar
 }
 
 // ExecutePhase3 阶段3：生成正文+配图
-func (s *ArticleAgentService) ExecutePhase3(ctx context.Context, state *model.ArticleState) error {
+func (s *ArticleAgentService) ExecutePhase3(ctx context.Context, state *aimodel.ArticleState) error {
 	log.Printf("阶段3：开始生成正文+配图, taskId=%s", state.TaskID)
 
-	// 联网搜索参考素材
 	s.executeWebSearch(ctx, state)
 
-	// 智能体3：生成正文（流式）
 	log.Printf("智能体3：开始生成正文, taskId=%s", state.TaskID)
 	if err := s.agent3GenerateContent(ctx, state); err != nil {
 		return fmt.Errorf("agent3 failed: %w", err)
@@ -645,7 +615,6 @@ func (s *ArticleAgentService) ExecutePhase3(ctx context.Context, state *model.Ar
 		"type": common.SSEMsgAgent3Complete,
 	})
 
-	// 智能体4：分析配图需求
 	log.Printf("智能体4：开始分析配图需求, taskId=%s", state.TaskID)
 	if err := s.agent4AnalyzeImageRequirements(ctx, state); err != nil {
 		return fmt.Errorf("agent4 failed: %w", err)
@@ -655,7 +624,6 @@ func (s *ArticleAgentService) ExecutePhase3(ctx context.Context, state *model.Ar
 		"imageRequirements": state.ImageRequirements,
 	})
 
-	// 智能体5：生成配图
 	log.Printf("智能体5：开始生成配图, taskId=%s", state.TaskID)
 	if err := s.agent5GenerateImages(ctx, state); err != nil {
 		return fmt.Errorf("agent5 failed: %w", err)
@@ -665,7 +633,6 @@ func (s *ArticleAgentService) ExecutePhase3(ctx context.Context, state *model.Ar
 		"images": state.Images,
 	})
 
-	// 图文合成：将配图插入正文
 	log.Printf("开始图文合成, taskId=%s", state.TaskID)
 	s.mergeImagesIntoContent(state)
 	s.sendMessage(state.TaskID, map[string]interface{}{
@@ -677,18 +644,16 @@ func (s *ArticleAgentService) ExecutePhase3(ctx context.Context, state *model.Ar
 	return nil
 }
 
-// agent1GenerateTitleOptions 智能体1：生成标题方案（3-5个）
-func (s *ArticleAgentService) agent1GenerateTitleOptions(ctx context.Context, state *model.ArticleState) error {
-	// 创建日志记录
+// agent1GenerateTitleOptions 智能体1：生成标题方案（3-5个，使用 eino）
+func (s *ArticleAgentService) agent1GenerateTitleOptions(ctx context.Context, state *aimodel.ArticleState) error {
 	startTime := time.Now()
-	agentLog := &model.AgentLog{
+	agentLog := &aimodel.AgentLog{
 		TaskID:    state.TaskID,
 		AgentName: "agent1_generate_titles",
 		StartTime: startTime,
 		Status:    "RUNNING",
 	}
 
-	// 使用 defer 确保日志一定会被保存
 	defer func() {
 		endTime := time.Now()
 		agentLog.EndTime = &endTime
@@ -697,15 +662,15 @@ func (s *ArticleAgentService) agent1GenerateTitleOptions(ctx context.Context, st
 		s.agentLogService.SaveLogAsync(agentLog)
 	}()
 
-	// 构建 prompt
 	prompt := strings.ReplaceAll(common.Agent1TitlePrompt, "{topic}", state.Topic)
 	prompt += s.getStylePrompt(state.Style)
 	agentLog.Prompt = &prompt
 
 	log.Printf("智能体1：发送请求到 LLM, promptLength=%d", len(prompt))
 
-	// 调用 LLM
-	content, err := llms.GenerateFromSinglePrompt(ctx, s.llm, prompt)
+	msg, err := s.chatModel.Generate(ctx, []*schema.Message{
+		schema.UserMessage(prompt),
+	})
 	if err != nil {
 		log.Printf("智能体1：LLM 调用失败, error=%v", err)
 		agentLog.Status = "FAILED"
@@ -714,10 +679,17 @@ func (s *ArticleAgentService) agent1GenerateTitleOptions(ctx context.Context, st
 		return fmt.Errorf("LLM call failed: %w", err)
 	}
 
-	log.Printf("智能体1：收到响应, contentLength=%d, content preview=%s...", len(content), truncateString(content, 100))
+	// 采集 Token 用量
+	if msg != nil && msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
+		state.AddTokenUsage(msg.ResponseMeta.Usage.PromptTokens,
+			msg.ResponseMeta.Usage.CompletionTokens,
+			msg.ResponseMeta.Usage.TotalTokens)
+	}
 
-	// 解析标题方案列表
-	var titleOptions []model.TitleOption
+	content := msg.Content
+	log.Printf("智能体1：收到响应, contentLength=%d", len(content))
+
+	var titleOptions []aimodel.TitleOption
 	if err := json.Unmarshal([]byte(content), &titleOptions); err != nil {
 		log.Printf("智能体1：标题方案解析失败, content=%s", content)
 		agentLog.Status = "FAILED"
@@ -728,29 +700,24 @@ func (s *ArticleAgentService) agent1GenerateTitleOptions(ctx context.Context, st
 
 	state.TitleOptions = titleOptions
 	agentLog.Status = "SUCCESS"
-	// 将输出数据转换为 JSON 格式
 	outputDataJSON, _ := json.Marshal(map[string]interface{}{
 		"optionsCount": len(titleOptions),
-		"message":      fmt.Sprintf("生成 %d 个标题方案", len(titleOptions)),
 	})
 	outputDataStr := string(outputDataJSON)
 	agentLog.OutputData = &outputDataStr
-	log.Printf("智能体1：标题方案生成成功, optionsCount=%d", len(titleOptions))
 	return nil
 }
 
-// AiModifyOutline AI 修改大纲
-func (s *ArticleAgentService) AiModifyOutline(ctx context.Context, taskID, mainTitle, subTitle string, currentOutline []model.OutlineSection, modifySuggestion string) ([]model.OutlineSection, error) {
-	// 创建日志记录
+// AiModifyOutline AI 修改大纲（使用 eino）
+func (s *ArticleAgentService) AiModifyOutline(ctx context.Context, taskID, mainTitle, subTitle string, currentOutline []aimodel.OutlineSection, modifySuggestion string) ([]aimodel.OutlineSection, error) {
 	startTime := time.Now()
-	agentLog := &model.AgentLog{
+	agentLog := &aimodel.AgentLog{
 		TaskID:    taskID,
 		AgentName: "ai_modify_outline",
 		StartTime: startTime,
 		Status:    "RUNNING",
 	}
 
-	// 使用 defer 确保日志一定会被保存
 	defer func() {
 		endTime := time.Now()
 		agentLog.EndTime = &endTime
@@ -759,17 +726,13 @@ func (s *ArticleAgentService) AiModifyOutline(ctx context.Context, taskID, mainT
 		s.agentLogService.SaveLogAsync(agentLog)
 	}()
 
-	// 构建当前大纲 JSON
 	currentOutlineJSON, _ := json.Marshal(currentOutline)
-	// 将输入数据转换为 JSON 格式
 	inputDataJSON, _ := json.Marshal(map[string]interface{}{
 		"outlineSectionsCount": len(currentOutline),
-		"suggestionLength":     len(modifySuggestion),
 	})
 	inputDataStr := string(inputDataJSON)
 	agentLog.InputData = &inputDataStr
 
-	// 构建 prompt
 	prompt := common.AiModifyOutlinePrompt
 	prompt = strings.ReplaceAll(prompt, "{mainTitle}", mainTitle)
 	prompt = strings.ReplaceAll(prompt, "{subTitle}", subTitle)
@@ -777,24 +740,20 @@ func (s *ArticleAgentService) AiModifyOutline(ctx context.Context, taskID, mainT
 	prompt = strings.ReplaceAll(prompt, "{modifySuggestion}", modifySuggestion)
 	agentLog.Prompt = &prompt
 
-	log.Printf("AI修改大纲：发送请求到 LLM, promptLength=%d", len(prompt))
-
-	// 调用 LLM
-	content, err := llms.GenerateFromSinglePrompt(ctx, s.llm, prompt)
+	msg, err := s.chatModel.Generate(ctx, []*schema.Message{
+		schema.UserMessage(prompt),
+	})
 	if err != nil {
-		log.Printf("AI修改大纲：LLM 调用失败, error=%v", err)
 		agentLog.Status = "FAILED"
 		errMsg := err.Error()
 		agentLog.ErrorMessage = &errMsg
 		return nil, fmt.Errorf("LLM call failed: %w", err)
 	}
 
-	log.Printf("AI修改大纲：收到响应, contentLength=%d", len(content))
+	content := msg.Content
 
-	// 解析修改后的大纲
-	var outlineResult model.OutlineResult
+	var outlineResult aimodel.OutlineResult
 	if err := json.Unmarshal([]byte(content), &outlineResult); err != nil {
-		log.Printf("AI修改大纲：大纲解析失败, content=%s", content)
 		agentLog.Status = "FAILED"
 		errMsg := "parse outline: " + err.Error()
 		agentLog.ErrorMessage = &errMsg
@@ -802,19 +761,16 @@ func (s *ArticleAgentService) AiModifyOutline(ctx context.Context, taskID, mainT
 	}
 
 	agentLog.Status = "SUCCESS"
-	// 将输出数据转换为 JSON 格式
 	outputDataJSON, _ := json.Marshal(map[string]interface{}{
 		"sectionsCount": len(outlineResult.Sections),
-		"message":       fmt.Sprintf("修改后大纲段落数: %d", len(outlineResult.Sections)),
 	})
 	outputDataStr := string(outputDataJSON)
 	agentLog.OutputData = &outputDataStr
-	log.Printf("AI修改大纲成功, sectionsCount=%d", len(outlineResult.Sections))
 	return outlineResult.Sections, nil
 }
 
 // buildSearchResultsSection 构建搜索结果注入文本
-func (s *ArticleAgentService) buildSearchResultsSection(results []model.SearchResult) string {
+func (s *ArticleAgentService) buildSearchResultsSection(results []aimodel.SearchResult) string {
 	if len(results) == 0 {
 		return ""
 	}
@@ -827,8 +783,7 @@ func (s *ArticleAgentService) buildSearchResultsSection(results []model.SearchRe
 		searchContent.WriteString(fmt.Sprintf("%d. 【%s】%s\n   来源: %s\n", i+1, r.Title, r.Content, r.URL))
 	}
 
-	result := strings.ReplaceAll(sb.String(), "{searchResults}", searchContent.String())
-	return result
+	return strings.ReplaceAll(sb.String(), "{searchResults}", searchContent.String())
 }
 
 // getStylePrompt 根据风格获取对应的 Prompt 附加内容

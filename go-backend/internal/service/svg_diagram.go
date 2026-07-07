@@ -6,12 +6,12 @@ import (
 	"log"
 	"strings"
 
+	"github.com/cloudwego/eino/schema"
+	eino_openai "github.com/cloudwego/eino-ext/components/model/openai"
+
 	"github.com/yupi/ai-passage-creator/internal/common"
 	"github.com/yupi/ai-passage-creator/internal/config"
 	"github.com/yupi/ai-passage-creator/internal/model"
-
-	"github.com/tmc/langchaingo/llms"
-	"github.com/tmc/langchaingo/llms/openai"
 )
 
 // SVGDiagramService SVG 概念示意图生成服务
@@ -75,14 +75,14 @@ func (s *SVGDiagramService) GenerateSVGDiagramData(requirement string) (*model.I
 	return model.FromBytes(svgBytes, "image/svg+xml"), nil
 }
 
-// callLLMToGenerateSVG 调用 LLM 生成 SVG 代码
+// callLLMToGenerateSVG 调用 LLM 生成 SVG 代码（使用 eino）
 func (s *SVGDiagramService) callLLMToGenerateSVG(requirement string) (string, error) {
-	// 创建 LLM 客户端
-	llm, err := openai.New(
-		openai.WithBaseURL("https://dashscope.aliyuncs.com/compatible-mode/v1"),
-		openai.WithToken(s.aiConfig.DashScope.APIKey),
-		openai.WithModel(s.aiConfig.DashScope.Model),
-	)
+	// 创建 eino ChatModel 客户端
+	chatModel, err := eino_openai.NewChatModel(context.Background(), &eino_openai.ChatModelConfig{
+		BaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+		APIKey:  s.aiConfig.DashScope.APIKey,
+		Model:   s.aiConfig.DashScope.Model,
+	})
 	if err != nil {
 		return "", fmt.Errorf("创建LLM客户端失败: %w", err)
 	}
@@ -90,20 +90,20 @@ func (s *SVGDiagramService) callLLMToGenerateSVG(requirement string) (string, er
 	// 构建提示词
 	prompt := strings.ReplaceAll(common.SVGDiagramGenerationPrompt, "{requirement}", requirement)
 
-	// 调用 LLM
-	ctx := context.Background()
-	content, err := llms.GenerateFromSinglePrompt(ctx, llm, prompt)
+	// 调用 LLM（使用 eino Generate）
+	msg, err := chatModel.Generate(context.Background(), []*schema.Message{
+		schema.UserMessage(prompt),
+	})
 	if err != nil {
 		return "", fmt.Errorf("LLM调用失败: %w", err)
 	}
 
-	return strings.TrimSpace(content), nil
+	return strings.TrimSpace(msg.Content), nil
 }
 
 // isValidSVG 验证 SVG 格式
 func (s *SVGDiagramService) isValidSVG(svgCode string) bool {
 	trimmed := strings.TrimSpace(svgCode)
-	// 简单验证：包含 <svg 和 </svg> 标签
 	return strings.Contains(strings.ToLower(trimmed), "<svg") &&
 		strings.Contains(strings.ToLower(trimmed), "</svg>")
 }

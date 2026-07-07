@@ -15,10 +15,11 @@ type Config struct {
 	Session    SessionConfig    `mapstructure:"session"`
 	AI         AIConfig         `mapstructure:"ai"`
 	Agent      AgentConfig      `mapstructure:"agent"`
+	Generation GenerationConfig `mapstructure:"generation"`
 	Pexels     PexelsConfig     `mapstructure:"pexels"`
 	Iconify    IconifyConfig    `mapstructure:"iconify"`
 	Mermaid    MermaidConfig    `mapstructure:"mermaid"`
-	NanoBanana NanoBananaConfig `mapstructure:"nano_banana"`
+	DashScopeImage DashScopeImageConfig `mapstructure:"dashscope_image"`
 	SVGDiagram SVGDiagramConfig `mapstructure:"svg_diagram"`
 	EmojiPack  EmojiPackConfig  `mapstructure:"emoji_pack"`
 	COS        COSConfig        `mapstructure:"cos"`
@@ -101,12 +102,11 @@ type MermaidConfig struct {
 	Timeout      int    `mapstructure:"timeout"` // 毫秒
 }
 
-// NanoBananaConfig Nano Banana (Gemini) 配置
-type NanoBananaConfig struct {
-	APIKey      string `mapstructure:"api_key"`
-	Model       string `mapstructure:"model"`        // gemini-2.5-flash-image
-	AspectRatio string `mapstructure:"aspect_ratio"` // 16:9/1:1/9:16
-	ImageSize   string `mapstructure:"image_size"`   // 1024x1024
+// DashScopeImageConfig 阿里云 DashScope AI 生图配置
+type DashScopeImageConfig struct {
+	APIKey string `mapstructure:"api_key"` // 可选，留空则使用 AI 配置中的 DashScope API Key
+	Model  string `mapstructure:"model"`   // qwen-image-2.0
+	Size   string `mapstructure:"size"`    // 1024*1024
 }
 
 // SVGDiagramConfig SVG 示意图配置
@@ -142,6 +142,17 @@ type WebSearchConfig struct {
 	Enabled    bool   `mapstructure:"enabled"`
 	APIKey     string `mapstructure:"api_key"`
 	MaxResults int    `mapstructure:"max_results"` // 每次搜索最大结果数，默认 5
+}
+
+// GenerationConfig 生成配置（章节并行 + 配图控制）
+type GenerationConfig struct {
+	// 章节并行配置
+	ChapterParallelEnabled bool `mapstructure:"chapter_parallel_enabled"` // 是否启用章节并行，默认 false
+	MaxChapterConcurrency  int  `mapstructure:"max_chapter_concurrency"`  // 最大并发章节数，默认 2
+	// 配图配置
+	ImagePerChapterEnabled bool `mapstructure:"image_per_chapter_enabled"` // 边写边配图开关，默认 true
+	// 审核配置
+	CoherenceCheckEnabled bool `mapstructure:"coherence_check_enabled"` // 全文连贯性审核，默认 false
 }
 
 // LogConfig 日志配置
@@ -214,9 +225,13 @@ func applyEnvOverrides(cfg *Config) {
 		cfg.Pexels.APIKey = val
 	}
 
-	// Nano Banana 配置
-	if val := getEnv("NANO_BANANA_API_KEY", ""); val != "" {
-		cfg.NanoBanana.APIKey = val
+	// DashScope 生图配置
+	if val := getEnv("DASHSCOPE_IMAGE_API_KEY", ""); val != "" {
+		cfg.DashScopeImage.APIKey = val
+	}
+	// 如果生图 API Key 未单独配置，复用 AI 配置中的 DashScope API Key
+	if cfg.DashScopeImage.APIKey == "" {
+		cfg.DashScopeImage.APIKey = cfg.AI.DashScope.APIKey
 	}
 
 	// Stripe 配置

@@ -84,7 +84,7 @@
                   <a-checkbox value="PEXELS">Pexels</a-checkbox>
                   <a-tooltip :title="isVip ? '' : '仅限 VIP 会员'">
                     <a-checkbox value="NANO_BANANA" :disabled="!isVip">
-                      Nano Banana
+                      AI 生图
                       <CrownOutlined v-if="!isVip" class="vip-icon" />
                     </a-checkbox>
                   </a-tooltip>
@@ -215,14 +215,23 @@
             </div>
           </div>
 
-          <!-- 正文预览（流式输出） -->
-          <div v-if="article.content" class="content-preview">
+          <!-- 章节卡片布局（章节并行模式） -->
+          <div v-if="isChapterParallelMode && chapterStates.size > 0" class="chapters-container">
+            <ChapterCard
+              v-for="chapter in sortedChapters"
+              :key="chapter.section"
+              :chapter="chapter"
+            />
+          </div>
+
+          <!-- 正文预览（流式输出 - 传统串行模式） -->
+          <div v-if="!isChapterParallelMode && article.content" class="content-preview">
             <div v-html="markdownToHtml(article.content)" class="markdown-body"></div>
             <span v-if="isStreaming" class="typing-cursor">|</span>
           </div>
 
           <!-- 配图进度 -->
-          <div v-if="currentStep === 5 && imageProgress > 0" class="image-progress-box">
+          <div v-if="currentStep >= 2 && imageProgress > 0" class="image-progress-box">
             <div class="progress-header">
               <PictureOutlined />
               <span>正在生成配图</span>
@@ -232,7 +241,7 @@
           </div>
 
           <!-- 加载占位 -->
-          <div v-if="currentStep === 0 && !article.mainTitle" class="loading-placeholder">
+          <div v-if="currentStep === 0 && !article.mainTitle && !isChapterParallelMode" class="loading-placeholder">
             <a-spin size="large" />
             <p>AI 正在构思标题...</p>
           </div>
@@ -243,6 +252,25 @@
           <div class="success-header">
             <CheckCircleFilled class="success-icon" />
             <span>文章创作完成！</span>
+          </div>
+
+          <!-- 生成统计横幅 -->
+          <div v-if="generationStats" class="stats-banner">
+            <div class="stats-banner-item">
+              <ClockCircleOutlined />
+              <span class="stats-banner-label">耗时</span>
+              <span class="stats-banner-value">{{ formatDuration(generationStats.durationMs) }}</span>
+            </div>
+            <div class="stats-banner-item">
+              <ThunderboltOutlined />
+              <span class="stats-banner-label">Token</span>
+              <span class="stats-banner-value">{{ generationStats.totalTokens.toLocaleString() }}</span>
+            </div>
+            <div v-if="generationStats.toolCalls && generationStats.toolCalls.length > 0" class="stats-banner-item">
+              <ToolOutlined />
+              <span class="stats-banner-label">工具调用</span>
+              <span class="stats-banner-value">{{ generationStats.toolCalls.length }} 次 ({{ generationStats.toolCalls.map(t => formatToolName(t.toolName)).join(', ') }})</span>
+            </div>
           </div>
 
           <div class="preview-header">
@@ -498,12 +526,28 @@
           </h4>
           <div class="stats-grid">
             <div class="stat-item">
-              <div class="stat-value">{{ (article.fullContent || article.content || '').length }}</div>
+              <div class="stat-value">{{ (article.fullContent || article.content || '').length.toLocaleString() }}</div>
               <div class="stat-label">字数</div>
             </div>
             <div class="stat-item">
               <div class="stat-value">{{ article.images?.length || 0 }}</div>
               <div class="stat-label">配图</div>
+            </div>
+            <div v-if="generationStats" class="stat-item">
+              <div class="stat-value">{{ formatDuration(generationStats.durationMs) }}</div>
+              <div class="stat-label">耗时</div>
+            </div>
+            <div v-if="generationStats" class="stat-item">
+              <div class="stat-value">{{ generationStats.totalTokens.toLocaleString() }}</div>
+              <div class="stat-label">Token</div>
+            </div>
+          </div>
+          <!-- 工具调用明细 -->
+          <div v-if="generationStats && generationStats.toolCalls && generationStats.toolCalls.length > 0" class="tool-calls-list">
+            <div class="tool-calls-title">工具调用明细</div>
+            <div v-for="(tc, idx) in generationStats.toolCalls" :key="idx" class="tool-call-item">
+              <span class="tool-call-name">{{ formatToolName(tc.toolName) }}</span>
+              <span class="tool-call-agent">{{ tc.agentName }}</span>
             </div>
           </div>
         </div>
@@ -557,7 +601,8 @@ import {
   PictureOutlined,
   WarningOutlined,
   CrownOutlined,
-  FileTextOutlined
+  FileTextOutlined,
+  ToolOutlined
 } from '@ant-design/icons-vue'
 import { createArticle, confirmTitle, confirmOutline } from '@/api/articleController'
 import { connectSSE, closeSSE, type SSEMessage } from '@/utils/sse'
@@ -565,6 +610,8 @@ import { isAdmin as checkIsAdmin, isVip as checkIsVip, hasQuota as checkHasQuota
 import { marked } from 'marked'
 import TitleSelectingStage from './components/TitleSelectingStage.vue'
 import OutlineEditingStage from './components/OutlineEditingStage.vue'
+import ChapterCard from './components/ChapterCard.vue'
+import type { ChapterData } from './components/ChapterCard.vue'
 
 const router = useRouter()
 const route = useRoute()
@@ -576,15 +623,12 @@ const isVip = computed(() => checkIsVip(loginUserStore.loginUser))
 const quota = computed(() => loginUserStore.loginUser.quota ?? 0)
 const hasQuota = computed(() => checkHasQuota(loginUserStore.loginUser))
 
-// 智能体步骤（对应后端 7 个步骤）
+// 智能体步骤（升级：章节并行模式）
 const agentSteps = [
   { title: '生成标题', description: 'AI 分析选题，生成吸睛标题' },
   { title: '规划大纲', description: '构建文章结构，理清脉络' },
-  { title: '联网搜索', description: '搜索最新案例和数据作为参考' },
-  { title: '撰写正文', description: '流式生成高质量文章内容' },
-  { title: '分析配图', description: '智能分析配图需求和位置' },
-  { title: '生成配图', description: '自动匹配高清无版权图片' },
-  { title: '图文合成', description: '将配图插入正文，完美呈现' },
+  { title: '章节并行生成', description: '多章节同时写作+配图' },
+  { title: '图文合成', description: '按章节合并，完美呈现' },
 ]
 
 // 示例选题
@@ -697,6 +741,32 @@ const article = ref<Partial<API.ArticleVO>>({
   images: [],
 })
 
+// === 升级：章节并行状态 ===
+const chapterStates = ref<Map<number, ChapterData>>(new Map())
+const sortedChapters = computed(() => {
+  const chapters = Array.from(chapterStates.value.values())
+  return chapters.sort((a, b) => a.section - b.section)
+})
+const isChapterParallelMode = ref(false)
+
+// 生成统计
+interface GenerationStats {
+  durationMs: number
+  totalPromptTokens: number
+  totalCompletionTokens: number
+  totalTokens: number
+  toolCalls: Array<{agentName: string, toolName: string, timestamp: number}>
+}
+const generationStats = ref<GenerationStats | null>(null)
+
+// 辅助方法：更新指定章节
+const updateChapter = (section: number, updates: Partial<ChapterData>) => {
+  const current = chapterStates.value.get(section)
+  if (current) {
+    chapterStates.value.set(section, { ...current, ...updates })
+  }
+}
+
 let eventSource: EventSource | null = null
 
 // Markdown 转 HTML
@@ -778,6 +848,26 @@ const addLog = (message: string, level: string = 'info') => {
 const formatLogTime = (timestamp: number) => {
   const date = new Date(timestamp)
   return date.toLocaleTimeString('zh-CN', { hour12: false })
+}
+
+// 格式化耗时
+const formatDuration = (ms: number) => {
+  if (ms < 1000) return `${ms}ms`
+  const seconds = Math.floor(ms / 1000)
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  const remainSeconds = seconds % 60
+  return `${minutes}分${remainSeconds}秒`
+}
+
+// 格式化工具调用名称
+const formatToolName = (toolName: string) => {
+  const map: Record<string, string> = {
+    'web_search': '搜索',
+    'fact_check': '核查',
+    'seo_optimize': 'SEO',
+  }
+  return map[toolName] || toolName
 }
 
 // 处理 SSE 消息
@@ -883,8 +973,14 @@ const handleSSEMessage = (msg: SSEMessage) => {
       currentPhase.value = 'COMPLETED'
       currentStep.value = 7
       isCompleted.value = true
+      generationStats.value = msg.stats || null
+      if (msg.stats) {
+        const toolNames = (msg.stats.toolCalls || []).map((t: any) => t.toolName).join(', ')
+        addLog(`✨ 文章创作完成！耗时 ${formatDuration(msg.stats.durationMs)}，消耗 ${msg.stats.totalTokens} tokens${toolNames ? '，工具: ' + toolNames : ''}`, 'success')
+      } else {
+        addLog('✨ 文章创作完成！', 'success')
+      }
       message.success('文章创作完成!')
-      addLog('✨ 文章创作完成！', 'success')
       break
 
     case 'ERROR':
@@ -893,6 +989,81 @@ const handleSSEMessage = (msg: SSEMessage) => {
       isCreating.value = false
       currentPhase.value = 'INPUT'
       addLog(`创作失败: ${msg.message || '未知错误'}`, 'error')
+      break
+
+    // === 升级：章节级并行 SSE 消息处理 ===
+    case 'CHAPTER_PHASE_START':
+      isChapterParallelMode.value = true
+      currentPhase.value = 'CONTENT_GENERATING'
+      currentStep.value = 2
+      chapterStates.value = new Map()
+      if (msg.sections) {
+        msg.sections.forEach((s: any) => {
+          chapterStates.value.set(s.section, {
+            section: s.section,
+            title: s.title,
+            content: '',
+            status: 'pending',
+            images: [],
+            imageRequirements: [],
+          })
+        })
+      }
+      addLog(`章节并行生成开始，共 ${msg.totalChapters} 个章节`, 'info')
+      break
+
+    case 'CHAPTER_START':
+      updateChapter(msg.section, { status: 'generating' })
+      addLog(`章节 ${msg.section}「${msg.sectionTitle}」开始生成`, 'info')
+      break
+
+    case 'CHAPTER_STREAMING':
+      // 章节正文流式输出
+      const chState = chapterStates.value.get(msg.section)
+      if (chState) {
+        chState.content += msg.content || ''
+        // 同时追加到 article.content 保持整体渲染
+        article.value.content += msg.content || ''
+      }
+      scrollToBottom()
+      break
+
+    case 'CHAPTER_CONTENT_DONE':
+      // 某章节正文完成
+      updateChapter(msg.section, { status: 'content_done', content: msg.content })
+      addLog(`章节 ${msg.section}「${msg.sectionTitle}」正文完成`, 'success')
+      break
+
+    case 'CHAPTER_IMAGE_ANALYSIS':
+      // 某章节配图需求分析完成
+      updateChapter(msg.section, {
+        status: 'content_done',
+        imageRequirements: msg.imageRequirements || [],
+      })
+      addLog(`章节 ${msg.section} 配图需求分析完成`, 'info')
+      break
+
+    case 'CHAPTER_IMAGE_GENERATING':
+      // 某章节开始生成配图
+      addLog(`章节 ${msg.section} 开始生成 ${msg.imageCount} 张配图`, 'info')
+      break
+
+    case 'IMAGE_COMPLETE':
+      // 单张配图完成（带 section 字段）
+      if (msg.section) {
+        const ch2 = chapterStates.value.get(msg.section)
+        if (ch2 && msg.image) {
+          ch2.images.push(msg.image)
+        }
+      }
+      imageCount.value++
+      imageProgress.value = Math.round((imageCount.value / totalImages.value) * 100)
+      break
+
+    case 'ALL_CHAPTERS_DONE':
+      // 所有章节完成
+      currentStep.value = 3
+      addLog('所有章节并行生成完成，开始图文合成', 'success')
       break
   }
 }
@@ -985,6 +1156,9 @@ const resetCreate = () => {
   outlineRaw.value = ''
   confirmLoading.value = false
   realtimeLogs.value = []
+  chapterStates.value = new Map()
+  isChapterParallelMode.value = false
+  generationStats.value = null
   article.value = {
     mainTitle: '',
     subTitle: '',
@@ -1514,6 +1688,13 @@ onBeforeUnmount(() => {
   font-size: 18px;
 }
 
+/* 章节卡片容器 */
+.chapters-container {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
 .image-progress-box {
   background: var(--color-background-secondary);
   border-radius: var(--radius-lg);
@@ -1566,6 +1747,78 @@ onBeforeUnmount(() => {
   .success-icon {
     font-size: 16px;
   }
+}
+
+/* 生成统计横幅 */
+.stats-banner {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 16px 20px;
+  background: var(--color-background-secondary);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border-light);
+  margin-bottom: 24px;
+}
+
+.stats-banner-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--color-text-secondary);
+
+  .anticon {
+    color: var(--color-primary);
+    font-size: 14px;
+  }
+}
+
+.stats-banner-label {
+  font-weight: 500;
+  color: var(--color-text-muted);
+}
+
+.stats-banner-value {
+  font-weight: 600;
+  color: var(--color-text);
+  margin-left: 2px;
+}
+
+/* 工具调用明细 */
+.tool-calls-list {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-border-light);
+}
+
+.tool-calls-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text-muted);
+  margin-bottom: 8px;
+}
+
+.tool-call-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 10px;
+  background: var(--color-background);
+  border-radius: var(--radius-sm);
+  margin-bottom: 4px;
+  font-size: 12px;
+}
+
+.tool-call-name {
+  font-weight: 600;
+  color: var(--color-primary);
+}
+
+.tool-call-agent {
+  color: var(--color-text-muted);
+  font-size: 11px;
+  font-family: monospace;
 }
 
 /* 右侧辅助面板 */

@@ -58,7 +58,7 @@ AI 爆款文章创作器是一个基于 **Spring AI Alibaba** 构建的智能图
 | Mermaid | 流程图/架构图生成 | AI Prompt 生成 | 全部用户 |
 | Iconify | 图标库检索 | 关键词检索 | 全部用户 |
 | 表情包 | Bing 图片搜索 | 关键词检索 | 全部用户 |
-| Nano Banana | Gemini AI 生图 | AI Prompt 生成 | VIP |
+| Nano Banana | DashScope AI 生图 (qwen-image-2.0) | AI Prompt 生成 | VIP |
 | SVG Diagram | AI 概念示意图 | AI Prompt 生成 | VIP |
 | Picsum | 随机图片 | 降级方案 | 自动触发 |
 
@@ -262,7 +262,7 @@ docker compose down -v
 | MYSQL_DATABASE | - | ai_passage_creator | 数据库名 |
 | BACKEND_PORT | - | 8123 | 后端端口 |
 | FRONTEND_PORT | - | 80 | 前端端口 |
-| NANO_BANANA_API_KEY | - | - | AI 生图（VIP功能） |
+| DASHSCOPE_IMAGE_API_KEY | - | - | AI 生图（VIP功能，留空复用 DASHSCOPE_API_KEY） |
 | STRIPE_API_KEY | - | - | Stripe 支付（VIP功能） |
 
 详见 `.env.example` 文件获取完整配置说明。
@@ -356,7 +356,7 @@ enabledImageMethods  -- 允许的配图方式（JSON 数组）
 | Pexels | https://www.pexels.com/api/ | 必需 |
 | Stripe | https://dashboard.stripe.com | 支付功能 |
 | 腾讯云 COS | https://console.cloud.tencent.com | 图片上传 |
-| Nano Banana | - | Gemini AI 生图（VIP 功能） |
+| DashScope | - | AI 生图 qwen-image-2.0（VIP 功能） |
 
 ## 🧪 测试账号
 

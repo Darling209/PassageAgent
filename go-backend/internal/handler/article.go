@@ -289,6 +289,37 @@ func (h *ArticleHandler) AiModifyOutline(c *gin.Context) {
 	c.JSON(http.StatusOK, common.Success(modifiedOutline))
 }
 
+// Resume 恢复任务（断点续传）
+func (h *ArticleHandler) Resume(c *gin.Context) {
+	taskID := c.Param("taskId")
+	if taskID == "" {
+		c.JSON(http.StatusOK, common.Error(common.ErrParams.WithMessage("任务ID不能为空")))
+		return
+	}
+
+	// 获取当前用户
+	session := sessions.Default(c)
+	user, err := h.userSvc.GetLoginUser(session)
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+
+	// 判断是否管理员
+	isAdmin := user.UserRole == common.AdminRole
+
+	// 调用 ResumeTask
+	if err := h.svc.ResumeTask(taskID, user.ID, isAdmin); err != nil {
+		handleError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, common.Success(map[string]interface{}{
+		"taskId":  taskID,
+		"message": "任务恢复已触发，请通过 SSE 监听进度",
+	}))
+}
+
 // GetExecutionLogs 获取任务执行日志
 func (h *ArticleHandler) GetExecutionLogs(c *gin.Context) {
 	taskID := c.Param("taskId")

@@ -88,6 +88,7 @@ func main() {
 			article.POST("/confirm-title", userAuth, application.ArticleHandler.ConfirmTitle)
 			article.POST("/confirm-outline", userAuth, application.ArticleHandler.ConfirmOutline)
 			article.POST("/ai-modify-outline", userAuth, application.ArticleHandler.AiModifyOutline)
+			article.POST("/:taskId/resume", userAuth, application.ArticleHandler.Resume)
 			article.GET("/progress/:taskId", application.ArticleHandler.GetProgress)
 			article.GET("/execution-logs/:taskId", application.ArticleHandler.GetExecutionLogs)
 			article.GET("/:taskId", userAuth, application.ArticleHandler.Get)

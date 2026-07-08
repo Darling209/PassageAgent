@@ -329,14 +329,22 @@ func (s *ArticleAgentService) agent4AnalyzeImageRequirements(ctx context.Context
 	availableMethods := s.buildAvailableMethodsDescription(state.EnabledImageMethods)
 	methodUsageGuide := s.buildMethodUsageGuide(state.EnabledImageMethods)
 
-	prompt := strings.ReplaceAll(common.Agent4ImageRequirementsPrompt, "{mainTitle}", state.Title.MainTitle)
-	prompt = strings.ReplaceAll(prompt, "{content}", state.Content)
-	prompt = strings.ReplaceAll(prompt, "{availableMethods}", availableMethods)
-	prompt = strings.ReplaceAll(prompt, "{methodUsageGuide}", methodUsageGuide)
-	agentLog.Prompt = &prompt
+	// 系统消息：包含角色、配图方式、规则、JSON 格式等元指令
+	systemPrompt := strings.ReplaceAll(common.Agent4ImageRequirementsSystemPrompt,
+		"{availableMethods}", availableMethods)
+	systemPrompt = strings.ReplaceAll(systemPrompt, "{methodUsageGuide}", methodUsageGuide)
+
+	// 用户消息：仅包含待分析的文章内容
+	userPrompt := strings.ReplaceAll(common.Agent4ImageRequirementsUserPrompt, "{mainTitle}", state.Title.MainTitle)
+	userPrompt = strings.ReplaceAll(userPrompt, "{content}", state.Content)
+
+	// 记录完整提示词用于日志
+	fullPrompt := systemPrompt + "\n\n" + userPrompt
+	agentLog.Prompt = &fullPrompt
 
 	msg, err := s.chatModel.Generate(ctx, []*schema.Message{
-		schema.UserMessage(prompt),
+		schema.SystemMessage(systemPrompt),
+		schema.UserMessage(userPrompt),
 	})
 	if err != nil {
 		agentLog.Status = "FAILED"

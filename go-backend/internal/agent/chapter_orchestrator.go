@@ -26,6 +26,7 @@ import (
 // ChapterOrchestrator 章节并行编排器
 // 将大纲拆分为 N 个章节子任务，通过 Worker Pool 并发执行
 // 每个子任务执行完整的"写正文 → 配图分析 → 配图生成"流水线
+// 升级：支持检查点断点续传，每完成一个步骤即持久化
 type ChapterOrchestrator struct {
 	cfg             *config.Config
 	chatModel       model.ToolCallingChatModel
@@ -33,6 +34,7 @@ type ChapterOrchestrator struct {
 	sseManager      *common.SSEManager
 	imageStrategy   *service.ImageServiceStrategy
 	searchService   *service.WebSearchService
+	checkpointSvc   *service.CheckpointService // 检查点服务
 
 	// Worker Pool 配置
 	maxConcurrency int // 最大并发章节数，默认 2
@@ -46,6 +48,7 @@ func NewChapterOrchestrator(
 	sseManager *common.SSEManager,
 	imageStrategy *service.ImageServiceStrategy,
 	searchService *service.WebSearchService,
+	checkpointSvc *service.CheckpointService,
 ) *ChapterOrchestrator {
 	maxConcurrency := 2
 	if cfg.Generation.MaxChapterConcurrency > 0 {
@@ -59,6 +62,7 @@ func NewChapterOrchestrator(
 		sseManager:      sseManager,
 		imageStrategy:   imageStrategy,
 		searchService:   searchService,
+		checkpointSvc:   checkpointSvc,
 		maxConcurrency:  maxConcurrency,
 	}
 }
@@ -129,6 +133,7 @@ func (o *ChapterOrchestrator) Execute(ctx context.Context, state *aimodel.Articl
 }
 
 // processChapter 处理单个章节的完整流水线
+// 升级：支持检查点断点续传，每完成一个步骤即持久化
 func (o *ChapterOrchestrator) processChapter(
 	ctx context.Context,
 	state *aimodel.ArticleState,
@@ -141,6 +146,7 @@ func (o *ChapterOrchestrator) processChapter(
 		Status:  aimodel.ChapterStatusGenerating,
 	}
 
+	taskID := state.TaskID
 	log.Printf("章节 %d (%s): 开始处理", section.Section, section.Title)
 
 	// 获取前置章节上下文
@@ -151,87 +157,247 @@ func (o *ChapterOrchestrator) processChapter(
 
 	// 通知前端：该章节开始生成
 	if o.sseManager != nil {
-		o.sseManager.Send(state.TaskID, map[string]interface{}{
+		o.sseManager.Send(taskID, map[string]interface{}{
 			"type":         common.SSEMsgChapterStart,
 			"section":      section.Section,
 			"sectionTitle": section.Title,
 		})
 	}
 
-	// === Step 1: 生成章节正文 ===
-	content, err := o.generateSectionContent(ctx, state, section, prevContext)
-	if err != nil {
-		result.Status = aimodel.ChapterStatusFailed
-		result.Content = fmt.Sprintf("## %s\n\n> 该章节生成失败，请手动编辑。\n\n", section.Title)
-		log.Printf("章节 %d: 正文生成失败: %v", section.Section, err)
-		return result
-	}
-	result.Content = content
-	result.Status = aimodel.ChapterStatusContentDone
-
-	// 通知前端：该章节正文完成
-	if o.sseManager != nil {
-		o.sseManager.Send(state.TaskID, map[string]interface{}{
-			"type":         common.SSEMsgChapterContentDone,
-			"section":      section.Section,
-			"sectionTitle": section.Title,
-			"content":      content,
-		})
-	}
-
-	// === Step 2: 分析该章节配图需求 ===
-	imagePerChapter := true
-	if !o.cfg.Generation.ImagePerChapterEnabled {
-		imagePerChapter = false
-	}
-
-	if imagePerChapter {
-		imageReqs, contentWithPlaceholders, err := o.analyzeSectionImages(ctx, state, section, content)
+	// === Step 1: 生成章节正文（检查点驱动）===
+	contentCPKey := aimodel.ChapterCheckpointKey(section.Section, "CONTENT")
+	if o.isCPDone(taskID, contentCPKey) {
+		// 从检查点恢复
+		var cpData aimodel.ChapterContentCP
+		if err := o.checkpointSvc.LoadCheckpoint(taskID, contentCPKey, &cpData); err == nil {
+			result.Content = cpData.Content
+			result.Status = aimodel.ChapterStatusContentDone
+			log.Printf("章节 %d: 从检查点恢复正文, 长度=%d", section.Section, len(cpData.Content))
+			if o.sseManager != nil {
+				o.sseManager.Send(taskID, map[string]interface{}{
+					"type":         common.SSEMsgChapterSkipped,
+					"section":      section.Section,
+					"sectionTitle": section.Title,
+					"step":         "CONTENT",
+				})
+				// 也推送已完成内容
+				o.sseManager.Send(taskID, map[string]interface{}{
+					"type":         common.SSEMsgChapterContentDone,
+					"section":      section.Section,
+					"sectionTitle": section.Title,
+					"content":      cpData.Content,
+				})
+			}
+		} else {
+			log.Printf("章节 %d: 检查点数据损坏，重新生成正文: %v", section.Section, err)
+			content, err := o.generateSectionContent(ctx, state, section, prevContext)
+			if err != nil {
+				result.Status = aimodel.ChapterStatusFailed
+				result.Content = fmt.Sprintf("## %s\n\n> 该章节生成失败，请手动编辑。\n\n", section.Title)
+				return result
+			}
+			result.Content = content
+			o.saveContentCP(taskID, contentCPKey, content)
+			result.Status = aimodel.ChapterStatusContentDone
+			o.sendContentDoneSSE(taskID, section, content)
+		}
+	} else {
+		// 正常生成
+		content, err := o.generateSectionContent(ctx, state, section, prevContext)
 		if err != nil {
-			log.Printf("章节 %d: 配图分析失败（非致命）: %v", section.Section, err)
-			// 配图分析失败不阻断流程，使用原始内容
-			result.ContentWithPlaceholders = content
-			result.Images = []aimodel.ImageResult{}
-			result.Status = aimodel.ChapterStatusImagesDone
+			result.Status = aimodel.ChapterStatusFailed
+			result.Content = fmt.Sprintf("## %s\n\n> 该章节生成失败，请手动编辑。\n\n", section.Title)
+			log.Printf("章节 %d: 正文生成失败: %v", section.Section, err)
 			return result
 		}
+		result.Content = content
+		// 写入检查点
+		o.saveContentCP(taskID, contentCPKey, content)
+		result.Status = aimodel.ChapterStatusContentDone
+		o.sendContentDoneSSE(taskID, section, content)
+	}
+
+	// === Step 2: 分析该章节配图需求（检查点驱动）===
+	imagePerChapter := o.cfg.Generation.ImagePerChapterEnabled
+
+	if imagePerChapter {
+		imageReqsCPKey := aimodel.ChapterCheckpointKey(section.Section, "IMAGE_REQS")
+		var imageReqs []aimodel.ImageRequirement
+		var contentWithPlaceholders string
+
+		if o.isCPDone(taskID, imageReqsCPKey) {
+			// 从检查点恢复
+			var cpData aimodel.ChapterImageReqsCP
+			if err := o.checkpointSvc.LoadCheckpoint(taskID, imageReqsCPKey, &cpData); err == nil {
+				imageReqs = cpData.ImageRequirements
+				contentWithPlaceholders = cpData.ContentWithPlaceholders
+				log.Printf("章节 %d: 从检查点恢复配图需求, 数量=%d", section.Section, len(imageReqs))
+				if o.sseManager != nil {
+					o.sseManager.Send(taskID, map[string]interface{}{
+						"type":              common.SSEMsgChapterImageAnalysis,
+						"section":           section.Section,
+						"imageRequirements": imageReqs,
+					})
+				}
+			} else {
+				// 检查点损坏，重新分析
+				imageReqs, contentWithPlaceholders, _ = o.doAnalyzeImages(ctx, state, section, result)
+				o.saveImageReqsCP(taskID, imageReqsCPKey, imageReqs, contentWithPlaceholders)
+			}
+		} else {
+			imageReqs, contentWithPlaceholders, _ = o.doAnalyzeImages(ctx, state, section, result)
+			if imageReqs != nil {
+				o.saveImageReqsCP(taskID, imageReqsCPKey, imageReqs, contentWithPlaceholders)
+			}
+		}
+
 		result.ImageRequirements = imageReqs
 		result.ContentWithPlaceholders = contentWithPlaceholders
 
-		// 通知前端：该章节配图分析完成
-		if o.sseManager != nil {
-			o.sseManager.Send(state.TaskID, map[string]interface{}{
-				"type":              common.SSEMsgChapterImageAnalysis,
-				"section":           section.Section,
-				"imageRequirements": imageReqs,
-			})
-		}
-
-		// === Step 3: 生成该章节配图 ===
+		// === Step 3: 生成该章节配图（检查点驱动）===
 		if len(imageReqs) > 0 {
-			// 通知前端开始生成配图
-			if o.sseManager != nil {
-				o.sseManager.Send(state.TaskID, map[string]interface{}{
-					"type":       common.SSEMsgChapterImageGenerating,
-					"section":    section.Section,
-					"imageCount": len(imageReqs),
-				})
-			}
+			imagesCPKey := aimodel.ChapterCheckpointKey(section.Section, "IMAGES")
+			var images []aimodel.ImageResult
 
-			images := o.generateSectionImages(ctx, state, imageReqs, section.Section)
-			result.Images = images
+			if o.isCPDone(taskID, imagesCPKey) {
+				// 从检查点恢复
+				var cpData aimodel.ChapterImagesCP
+				if err := o.checkpointSvc.LoadCheckpoint(taskID, imagesCPKey, &cpData); err == nil {
+					images = cpData.Images
+					log.Printf("章节 %d: 从检查点恢复配图, 数量=%d", section.Section, len(images))
+					result.Images = images
+					// 推送每张已恢复的图片
+					for _, img := range images {
+						if o.sseManager != nil {
+							o.sseManager.Send(taskID, map[string]interface{}{
+								"type":    common.SSEMsgImageComplete,
+								"section": section.Section,
+								"image":   img,
+							})
+						}
+					}
+				} else {
+					// 检查点损坏，重新生成
+					images = o.doGenerateImages(ctx, state, imageReqs, section.Section)
+					result.Images = images
+					o.saveImagesCP(taskID, imagesCPKey, images)
+				}
+			} else {
+				images = o.doGenerateImages(ctx, state, imageReqs, section.Section)
+				result.Images = images
+				o.saveImagesCP(taskID, imagesCPKey, images)
+			}
 		} else {
 			result.Images = []aimodel.ImageResult{}
 		}
 	} else {
 		// 不启用边写边配图，保持原始内容
-		result.ContentWithPlaceholders = content
+		result.ContentWithPlaceholders = result.Content
 		result.Images = []aimodel.ImageResult{}
 	}
 
 	result.Status = aimodel.ChapterStatusImagesDone
 
 	return result
+}
+
+// === 检查点辅助方法 ===
+
+// isCPDone 判断检查点是否已完成
+func (o *ChapterOrchestrator) isCPDone(taskID, key string) bool {
+	if o.checkpointSvc == nil {
+		return false
+	}
+	return o.checkpointSvc.IsCheckpointDone(taskID, key)
+}
+
+// saveContentCP 保存正文检查点
+func (o *ChapterOrchestrator) saveContentCP(taskID, key, content string) {
+	if o.checkpointSvc == nil {
+		return
+	}
+	_ = o.checkpointSvc.SaveCheckpoint(taskID, key,
+		aimodel.ChapterContentCP{Content: content},
+		aimodel.CheckpointStatusDone)
+}
+
+// saveImageReqsCP 保存配图需求检查点
+func (o *ChapterOrchestrator) saveImageReqsCP(taskID, key string, reqs []aimodel.ImageRequirement, cwp string) {
+	if o.checkpointSvc == nil {
+		return
+	}
+	_ = o.checkpointSvc.SaveCheckpoint(taskID, key,
+		aimodel.ChapterImageReqsCP{
+			ImageRequirements:       reqs,
+			ContentWithPlaceholders: cwp,
+		},
+		aimodel.CheckpointStatusDone)
+}
+
+// saveImagesCP 保存配图结果检查点
+func (o *ChapterOrchestrator) saveImagesCP(taskID, key string, images []aimodel.ImageResult) {
+	if o.checkpointSvc == nil {
+		return
+	}
+	_ = o.checkpointSvc.SaveCheckpoint(taskID, key,
+		aimodel.ChapterImagesCP{Images: images},
+		aimodel.CheckpointStatusDone)
+}
+
+// sendContentDoneSSE 发送正文完成 SSE
+func (o *ChapterOrchestrator) sendContentDoneSSE(taskID string, section aimodel.OutlineSection, content string) {
+	if o.sseManager != nil {
+		o.sseManager.Send(taskID, map[string]interface{}{
+			"type":         common.SSEMsgChapterContentDone,
+			"section":      section.Section,
+			"sectionTitle": section.Title,
+			"content":      content,
+		})
+	}
+}
+
+// doAnalyzeImages 执行配图分析（提取自原 processChapter，失败不阻断流程）
+func (o *ChapterOrchestrator) doAnalyzeImages(
+	ctx context.Context,
+	state *aimodel.ArticleState,
+	section aimodel.OutlineSection,
+	result *aimodel.ChapterResult,
+) ([]aimodel.ImageRequirement, string, string) {
+	imageReqs, contentWithPlaceholders, err := o.analyzeSectionImages(ctx, state, section, result.Content)
+	if err != nil {
+		log.Printf("章节 %d: 配图分析失败（非致命）: %v", section.Section, err)
+		result.Images = []aimodel.ImageResult{}
+		result.Status = aimodel.ChapterStatusImagesDone
+		return nil, result.Content, ""
+	}
+	// SSE
+	if o.sseManager != nil {
+		o.sseManager.Send(state.TaskID, map[string]interface{}{
+			"type":              common.SSEMsgChapterImageAnalysis,
+			"section":           section.Section,
+			"imageRequirements": imageReqs,
+		})
+	}
+	return imageReqs, contentWithPlaceholders, ""
+}
+
+// doGenerateImages 执行配图生成（提取自原 processChapter）
+func (o *ChapterOrchestrator) doGenerateImages(
+	ctx context.Context,
+	state *aimodel.ArticleState,
+	imageReqs []aimodel.ImageRequirement,
+	sectionIndex int,
+) []aimodel.ImageResult {
+	// 通知前端开始生成配图
+	if o.sseManager != nil {
+		o.sseManager.Send(state.TaskID, map[string]interface{}{
+			"type":       common.SSEMsgChapterImageGenerating,
+			"section":    sectionIndex,
+			"imageCount": len(imageReqs),
+		})
+	}
+
+	return o.generateSectionImages(ctx, state, imageReqs, sectionIndex)
 }
 
 // generateSectionContent 为单个章节生成正文
@@ -457,14 +623,19 @@ func (o *ChapterOrchestrator) analyzeSectionImages(
 	availableMethods := o.buildAvailableMethodsDescription(enabledMethods)
 	methodUsageGuide := o.buildMethodUsageGuide(enabledMethods)
 
-	prompt := strings.ReplaceAll(common.Agent4ImageRequirementsPrompt, "{mainTitle}",
+	// 系统消息：包含角色、配图方式、规则、JSON 格式等元指令
+	systemPrompt := strings.ReplaceAll(common.Agent4ImageRequirementsSystemPrompt,
+		"{availableMethods}", availableMethods)
+	systemPrompt = strings.ReplaceAll(systemPrompt, "{methodUsageGuide}", methodUsageGuide)
+
+	// 用户消息：仅包含待分析的文章内容
+	userPrompt := strings.ReplaceAll(common.Agent4ImageRequirementsUserPrompt, "{mainTitle}",
 		fmt.Sprintf("%s - %s", state.Title.MainTitle, section.Title))
-	prompt = strings.ReplaceAll(prompt, "{content}", content)
-	prompt = strings.ReplaceAll(prompt, "{availableMethods}", availableMethods)
-	prompt = strings.ReplaceAll(prompt, "{methodUsageGuide}", methodUsageGuide)
+	userPrompt = strings.ReplaceAll(userPrompt, "{content}", content)
 
 	msg, err := o.chatModel.Generate(ctx, []*schema.Message{
-		schema.UserMessage(prompt),
+		schema.SystemMessage(systemPrompt),
+		schema.UserMessage(userPrompt),
 	})
 	if err != nil {
 		return nil, content, err

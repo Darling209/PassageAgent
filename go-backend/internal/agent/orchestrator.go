@@ -21,12 +21,14 @@ import (
 // ArticleAgentOrchestrator 文章智能体编排器
 // 使用 eino 框架编排文章生成流程，支持并行配图生成
 // 升级后：取消了独立的 WebSearchAgent，搜索/核查/SEO 作为 ContentAgent 的 Tool
+// 升级：支持检查点断点续传
 type ArticleAgentOrchestrator struct {
 	cfg                    *config.Config
 	chatModel              model.ToolCallingChatModel
 	agentLogService        *service.AgentLogService
 	sseManager             *common.SSEManager
 	imageStrategy          *service.ImageServiceStrategy
+	checkpointSvc          *service.CheckpointService // 检查点服务
 	titleGenerator         Agent
 	outlineGenerator       Agent
 	contentGenerator       *agents.ContentAgentWithTool // 🔄 升级：ReAct + 3 Tools
@@ -47,6 +49,7 @@ func NewArticleAgentOrchestrator(
 	sseManager *common.SSEManager,
 	imageStrategy *service.ImageServiceStrategy,
 	searchService *service.WebSearchService,
+	checkpointSvc *service.CheckpointService,
 ) *ArticleAgentOrchestrator {
 	// 创建 eino Tools
 	webSearchTool := tools.NewWebSearchTool(searchService, sseManager)
@@ -59,6 +62,7 @@ func NewArticleAgentOrchestrator(
 		agentLogService: agentLogService,
 		sseManager:      sseManager,
 		imageStrategy:   imageStrategy,
+		checkpointSvc:   checkpointSvc,
 		titleGenerator:  agents.NewTitleGeneratorAgent(chatModel, agentLogService),
 		outlineGenerator: agents.NewOutlineGeneratorAgent(chatModel),
 		// 🔄 升级：ContentAgentWithTool 替代原来的 ContentGeneratorAgent + WebSearchAgent
@@ -71,7 +75,7 @@ func NewArticleAgentOrchestrator(
 		contentMerger:          agents.NewContentMergerAgent(agentLogService),
 		// === 升级：章节并行编排 ===
 		chapterOrchestrator: NewChapterOrchestrator(
-			cfg, chatModel, agentLogService, sseManager, imageStrategy, searchService,
+			cfg, chatModel, agentLogService, sseManager, imageStrategy, searchService, checkpointSvc,
 		),
 		chapterMerger: NewContentMergerAgent(agentLogService),
 	}
@@ -162,6 +166,17 @@ func (o *ArticleAgentOrchestrator) executePhase3Parallel(ctx context.Context, st
 		"type":        common.SSEMsgMergeComplete,
 		"fullContent": state.FullContent,
 	})
+
+	// 写入合并检查点
+	if o.checkpointSvc != nil {
+		_ = o.checkpointSvc.SaveCheckpoint(state.TaskID,
+			aimodel.CheckpointMerge,
+			map[string]interface{}{
+				"fullContent": state.FullContent,
+				"images":      state.Images,
+			},
+			aimodel.CheckpointStatusDone)
+	}
 
 	log.Printf("阶段3（并行编排器）：所有阶段完成, 正文长度=%d, 图片数=%d",
 		len(state.FullContent), len(state.Images))

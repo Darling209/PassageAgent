@@ -54,6 +54,7 @@ func New(cfg *config.Config) (*App, error) {
 	articleStore := store.NewArticleStore(db)
 	paymentStore := store.NewPaymentStore(db)
 	agentLogStore := store.NewAgentLogStore(db)
+	checkpointStore := store.NewCheckpointStore(db)
 
 	// SSE 管理器
 	sseManager := common.NewSSEManager()
@@ -112,6 +113,9 @@ func New(cfg *config.Config) (*App, error) {
 	// 获取 eino ChatModel 实例（从 agentService 中获取，避免重复初始化）
 	chatModel := agentService.GetChatModel()
 
+	// 创建检查点服务
+	checkpointService := service.NewCheckpointService(checkpointStore, articleStore)
+
 	// 创建多智能体编排器（使用 eino 框架）
 	orchestrator := agent.NewArticleAgentOrchestrator(
 		cfg,
@@ -120,6 +124,7 @@ func New(cfg *config.Config) (*App, error) {
 		sseManager,
 		imageStrategy,
 		webSearchService,
+		checkpointService,
 	)
 
 	log.Printf("智能体编排器初始化完成（eino 框架），启用状态: %v", cfg.Agent.Orchestrator.Enabled)
@@ -131,7 +136,14 @@ func New(cfg *config.Config) (*App, error) {
 		cfg,
 		quotaService,
 		sseManager,
+		checkpointService,
 	)
+
+	// 创建并启动孤儿任务恢复调度器
+	orphanRecovery := service.NewOrphanRecoveryScheduler(checkpointStore, articleService)
+	go orphanRecovery.Start(context.Background())
+	orphanRecovery.ScanNow() // 服务启动时立即全量扫描一次
+	log.Println("孤儿任务恢复调度器已启动")
 
 	// 支付服务
 	paymentService := service.NewPaymentService(&cfg.Stripe, userStore, paymentStore, db)

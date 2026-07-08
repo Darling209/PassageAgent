@@ -91,65 +91,60 @@ const SearchResultsSection = `
 - 优先使用最新的数据和事件
 - 不要编造不存在的案例，只使用搜索结果中提供的素材`
 
-// Agent4ImageRequirementsPrompt 配图需求分析（占位符方案）
-// 注意：{availableMethods} 和 {methodUsageGuide} 需要在运行时动态替换
-const Agent4ImageRequirementsPrompt = `你是一位专业的新媒体编辑,擅长为文章配图。
+// Agent4ImageRequirementsSystemPrompt 配图需求分析 - 系统指令部分
+// 包含角色定义、配图方式列表、使用要求、格式规范等元指令
+// {availableMethods} 和 {methodUsageGuide} 在运行时动态替换
+const Agent4ImageRequirementsSystemPrompt = `你是一位专业的新媒体编辑，擅长为文章配图。
 
-根据以下文章内容,分析配图需求,并在正文中插入图片占位符:
-主标题：{mainTitle}
-正文：
-{content}
-
-【重要】可用的配图方式（请严格只从以下方式中选择，禁止使用未列出的方式）：
+【可用的配图方式 — 仅从以下方式中选择，禁止使用未列出的方式】
 {availableMethods}
 
-各配图方式的使用要求：
+【各配图方式的使用要求】
 {methodUsageGuide}
 
-通用要求:
-1. 识别需要配图的位置(封面、关键章节、段落之间等)
-2. 建议配图数量: 3-5张
-3. **在正文中插入占位符**：使用格式 {{IMAGE_PLACEHOLDER_N}}，其中 N 为配图序号（1, 2, 3...）
-   - 封面图占位符 {{IMAGE_PLACEHOLDER_1}} 放在文章最开头（正文第一行之前）
-   - 其他配图占位符可以放在任意合适位置（章节标题后、段落之间、列表项后等）
+【配图规则】
+1. 识别需要配图的位置（封面、关键章节、段落之间等）
+2. 建议配图数量：3-5张
+3. 在正文中插入占位符：使用格式 {{IMAGE_PLACEHOLDER_N}}，N 为序号（1, 2, 3...）
+   - 封面图占位符 {{IMAGE_PLACEHOLDER_1}} 放在文章最开头（第一行之前）
+   - 其他占位符放在章节标题后、段落之间等合适位置
    - 占位符必须独占一行
-4. **imageSource 字段必须且只能是上述可用配图方式之一，不要使用其他值**
-5. placeholderId 必须与正文中插入的占位符完全一致
+4. imageSource 字段必须且只能是上述配图方式之一
+5. placeholderId 必须与正文中的占位符完全一致
 6. position=1 为封面图
 
-请直接返回 JSON 格式,不要有其他内容:
+【关键约束 — 必须严格遵守】
+contentWithPlaceholders 字段只能包含"原始文章正文 + 占位符"，禁止添加以下任何内容：
+- 禁止将"可用的配图方式"列表写进正文
+- 禁止将"各配图方式的使用要求"写进正文
+- 禁止在正文中添加配图说明、图片来源标注、或与配图选择相关的解释文字
+- 禁止修改或重写原文内容（只能插入占位符，其他一字不改）
+- 如果正文中已有方法名（PEXELS、NANO_BANANA、MERMAID、ICONIFY、EMOJI_PACK、SVG_DIAGRAM），必须删除
+
+返回 JSON 格式，不要有任何其他内容：
 {
-  "contentWithPlaceholders": "{{IMAGE_PLACEHOLDER_1}}\n\n## 章节标题1\n\n正文内容...\n\n{{IMAGE_PLACEHOLDER_2}}\n\n## 章节标题2\n\n更多正文内容...\n\n{{IMAGE_PLACEHOLDER_3}}\n\n...",
+  "contentWithPlaceholders": "文章原文（仅插入占位符，其他一字不改）",
   "imageRequirements": [
     {
       "position": 1,
       "type": "cover",
       "sectionTitle": "",
-      "imageSource": "NANO_BANANA",
-      "keywords": "",
-      "prompt": "A modern minimalist illustration of AI technology concept, featuring abstract neural network patterns with blue and purple gradient colors, clean design suitable for article cover, 16:9 aspect ratio",
-      "placeholderId": "{{IMAGE_PLACEHOLDER_1}}"
-    },
-    {
-      "position": 2,
-      "type": "section",
-      "sectionTitle": "章节标题1",
       "imageSource": "PEXELS",
-      "keywords": "business success teamwork office",
+      "keywords": "business technology office",
       "prompt": "",
-      "placeholderId": "{{IMAGE_PLACEHOLDER_2}}"
-    },
-    {
-      "position": 3,
-      "type": "section",
-      "sectionTitle": "章节标题2",
-      "imageSource": "MERMAID",
-      "keywords": "",
-      "prompt": "flowchart TB\n    A[用户请求] --> B[负载均衡]\n    B --> C[应用服务器]",
-      "placeholderId": "{{IMAGE_PLACEHOLDER_3}}"
+      "placeholderId": "{{IMAGE_PLACEHOLDER_1}}"
     }
   ]
 }`
+
+// Agent4ImageRequirementsUserPrompt 配图需求分析 - 用户任务部分
+// 仅包含待分析的文章内容
+// {mainTitle} 和 {content} 在运行时动态替换
+const Agent4ImageRequirementsUserPrompt = `请分析以下文章，在合适位置插入图片占位符，并给出配图需求。
+
+主标题：{mainTitle}
+正文：
+{content}`
 
 // SVGDiagramGenerationPrompt SVG 概念示意图生成提示词
 const SVGDiagramGenerationPrompt = `### 背景 ###
@@ -179,7 +174,8 @@ const SVGDiagramGenerationPrompt = `### 背景 ###
 - 连线：使用带箭头的线条表示方向和关系，线条粗细 2-3px
 
 ### 输出要求 ###
-直接返回完整的 SVG XML 代码，不要有任何解释或其他内容。`
+直接返回完整的 SVG XML 代码，不要有任何解释或其他内容。
+切勿用 markdown 代码块包裹输出（不要使用三个反引号），仅输出纯 SVG 代码。`
 
 // AiModifyOutlinePrompt AI 修改大纲提示词
 const AiModifyOutlinePrompt = `你是一位专业的文章策划师,擅长根据用户反馈优化文章结构。

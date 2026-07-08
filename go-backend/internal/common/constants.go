@@ -55,6 +55,8 @@ const (
 	SSEMsgFactCheckCall    = "FACT_CHECK_CALL"   // 事实核查工具被调用
 	SSEMsgSEOCall          = "SEO_CALL"          // SEO优化工具被调用
 
+	SSEMsgTaskResumed = "TASK_RESUMED" // 任务从检查点恢复
+
 	// === 升级：章节级并行 SSE 消息类型 ===
 	SSEMsgChapterPhaseStart     = "CHAPTER_PHASE_START"     // 进入章节并行生成阶段
 	SSEMsgChapterStart          = "CHAPTER_START"           // 单个章节开始生成
@@ -63,6 +65,7 @@ const (
 	SSEMsgChapterImageAnalysis  = "CHAPTER_IMAGE_ANALYSIS"  // 单个章节配图需求分析完成
 	SSEMsgChapterImageGenerating = "CHAPTER_IMAGE_GENERATING" // 单个章节开始生成配图
 	SSEMsgAllChaptersDone       = "ALL_CHAPTERS_DONE"       // 所有章节处理完成，等待合并
+	SSEMsgChapterSkipped        = "CHAPTER_SKIPPED"         // 章节已从检查点恢复（跳过生成）
 )
 
 // Pexels 相关常量

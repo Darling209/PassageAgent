@@ -98,12 +98,89 @@ func (s *SVGDiagramService) callLLMToGenerateSVG(requirement string) (string, er
 		return "", fmt.Errorf("LLM调用失败: %w", err)
 	}
 
-	return strings.TrimSpace(msg.Content), nil
+	// 提取纯 SVG 代码（去除 LLM 可能包裹的 markdown 代码块或 HTML）
+	svgCode := extractPureSVG(msg.Content)
+	if svgCode == "" {
+		return "", fmt.Errorf("LLM 响应中未提取到有效的 SVG 代码")
+	}
+
+	return svgCode, nil
+}
+
+// extractPureSVG 从 LLM 响应中提取纯 SVG 代码
+// 处理 LLM 常见的包裹方式：markdown 代码块、HTML 文档壳等
+func extractPureSVG(raw string) string {
+	content := strings.TrimSpace(raw)
+	if content == "" {
+		return ""
+	}
+
+	// 1. 去除 markdown 代码块包裹（```svg ... ``` 或 ```xml ... ``` 或 ``` ... ```）
+	// 尝试匹配以 ``` 开头、``` 结尾的模式
+	if strings.HasPrefix(content, "```") {
+		// 找到第一个换行后的内容开始位置
+		codeStart := strings.Index(content, "\n")
+		if codeStart == -1 {
+			return "" // 没有实际内容
+		}
+		// 找到最后一个 ``` 之前的位置
+		lastFence := strings.LastIndex(content, "```")
+		if lastFence <= codeStart {
+			return "" // 没有闭合的代码块
+		}
+		content = strings.TrimSpace(content[codeStart:lastFence])
+	}
+
+	// 2. 去除可能的 HTML 文档壳
+	// 如果内容包含 <html> 或 <body> 标签，提取其中的 SVG
+	lowerContent := strings.ToLower(content)
+	svgStart := strings.Index(lowerContent, "<svg")
+	svgEnd := strings.LastIndex(lowerContent, "</svg>")
+	if svgStart != -1 && svgEnd != -1 && svgEnd > svgStart {
+		// 提取从 <svg 到 </svg> 结束（包含闭合标签）
+		content = content[svgStart : svgEnd+len("</svg>")]
+	}
+
+	// 3. 再次去除可能的残留 markdown 代码块标记
+	content = strings.TrimSpace(content)
+	if strings.HasPrefix(content, "```") {
+		codeStart := strings.Index(content, "\n")
+		if codeStart != -1 {
+			lastFence := strings.LastIndex(content, "```")
+			if lastFence > codeStart {
+				content = strings.TrimSpace(content[codeStart:lastFence])
+			}
+		}
+	}
+
+	return content
 }
 
 // isValidSVG 验证 SVG 格式
+// 必须是纯 SVG/XML 开头，且包含完整的 <svg> 标签
 func (s *SVGDiagramService) isValidSVG(svgCode string) bool {
 	trimmed := strings.TrimSpace(svgCode)
-	return strings.Contains(strings.ToLower(trimmed), "<svg") &&
-		strings.Contains(strings.ToLower(trimmed), "</svg>")
+	lower := strings.ToLower(trimmed)
+
+	// 必须以 <svg 或 <?xml 开头（拒绝 markdown、HTML 等非 SVG 内容）
+	if !strings.HasPrefix(lower, "<svg") && !strings.HasPrefix(lower, "<?xml") {
+		log.Printf("isValidSVG: 内容不以 <svg 或 <?xml 开头，开头为: %.50s", trimmed)
+		return false
+	}
+
+	// 必须包含 <svg 和 </svg>
+	hasOpen := strings.Contains(lower, "<svg")
+	hasClose := strings.Contains(lower, "</svg>")
+	if !hasOpen || !hasClose {
+		log.Printf("isValidSVG: 缺少 <svg> 标签, hasOpen=%v, hasClose=%v", hasOpen, hasClose)
+		return false
+	}
+
+	// 不能包含 markdown 代码块标记
+	if strings.Contains(trimmed, "```") {
+		log.Println("isValidSVG: 内容包含 markdown 代码块标记 ```")
+		return false
+	}
+
+	return true
 }

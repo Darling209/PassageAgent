@@ -18,12 +18,13 @@ import (
 
 // ArticleService 文章服务
 type ArticleService struct {
-	store        *store.ArticleStore
-	agentSvc     *ArticleAgentService
-	orchestrator AgentOrchestrator // 新增：多智能体编排器
-	cfg          *config.Config    // 新增：配置对象
-	quotaSvc     *QuotaService
-	sseManager   *common.SSEManager
+	store         *store.ArticleStore
+	agentSvc      *ArticleAgentService
+	orchestrator  AgentOrchestrator     // 新增：多智能体编排器
+	cfg           *config.Config        // 新增：配置对象
+	quotaSvc      *QuotaService
+	sseManager    *common.SSEManager
+	checkpointSvc *CheckpointService    // 检查点服务
 }
 
 // AgentOrchestrator 智能体编排器接口（用于依赖注入）
@@ -41,14 +42,16 @@ func NewArticleService(
 	cfg *config.Config,
 	quotaSvc *QuotaService,
 	sseManager *common.SSEManager,
+	checkpointSvc *CheckpointService,
 ) *ArticleService {
 	return &ArticleService{
-		store:        st,
-		agentSvc:     agentSvc,
-		orchestrator: orchestrator,
-		cfg:          cfg,
-		quotaSvc:     quotaSvc,
-		sseManager:   sseManager,
+		store:         st,
+		agentSvc:      agentSvc,
+		orchestrator:  orchestrator,
+		cfg:           cfg,
+		quotaSvc:      quotaSvc,
+		sseManager:    sseManager,
+		checkpointSvc: checkpointSvc,
 	}
 }
 
@@ -237,6 +240,12 @@ func (s *ArticleService) ExecutePhase1Async(taskID, topic, style string) {
 		return
 	}
 
+	// 写入检查点：标题方案已完成
+	if s.checkpointSvc != nil {
+		_ = s.checkpointSvc.SaveCheckpoint(taskID, model.CheckpointTitleOptions,
+			state.TitleOptions, model.CheckpointStatusDone)
+	}
+
 	// 更新阶段为等待选择标题
 	_ = s.UpdatePhase(taskID, model.PhaseTitleSelecting)
 
@@ -313,6 +322,12 @@ func (s *ArticleService) ExecutePhase2Async(taskID string) {
 	outlineStr := string(outlineJSON)
 	article.Outline = &outlineStr
 	_ = s.store.Update(article)
+
+	// 写入检查点：大纲已完成
+	if s.checkpointSvc != nil {
+		_ = s.checkpointSvc.SaveCheckpoint(taskID, model.CheckpointOutline,
+			state.Outline.Sections, model.CheckpointStatusDone)
+	}
 
 	// 更新阶段为等待编辑大纲
 	_ = s.UpdatePhase(taskID, model.PhaseOutlineEditing)
@@ -419,6 +434,11 @@ func (s *ArticleService) ExecutePhase3Async(taskID string) {
 
 	// 更新状态为已完成
 	_ = s.store.UpdateStatus(taskID, model.StatusCompleted, nil)
+
+	// 清理检查点（任务已完成，不再需要）
+	if s.checkpointSvc != nil {
+		s.checkpointSvc.CleanupCheckpoints(taskID)
+	}
 
 	// 推送完成消息（含统计信息）
 	s.sseManager.Send(taskID, map[string]interface{}{
@@ -617,6 +637,73 @@ func (s *ArticleService) handleStreamMessage(taskID, message string) {
 			"message": message,
 		})
 	}
+}
+
+// ResumeTask 从检查点恢复任务执行
+// 根据当前 Phase 判断从哪个阶段继续，编排器内部自动跳过已完成的章节
+func (s *ArticleService) ResumeTask(taskID string, userID int64, isAdmin bool) error {
+	// 1. 获取文章
+	article, err := s.store.GetByTaskID(taskID)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return common.ErrNotFound.WithMessage("文章不存在")
+		}
+		return common.ErrSystem
+	}
+
+	// 2. 权限校验
+	if !isAdmin && article.UserID != userID {
+		return common.ErrNoAuth
+	}
+
+	// 3. 判断是否可恢复
+	if article.Status == model.StatusCompleted {
+		return common.ErrParams.WithMessage("该任务已完成，无需恢复")
+	}
+
+	if article.Status == model.StatusPending {
+		return common.ErrParams.WithMessage("该任务尚未开始，无需恢复")
+	}
+
+	// 检查是否有检查点
+	if s.checkpointSvc != nil && !s.checkpointSvc.HasAnyCheckpoint(taskID) &&
+		article.Status == model.StatusFailed {
+		return common.ErrParams.WithMessage("该任务无检查点记录，无法恢复，请重新创建")
+	}
+
+	log.Printf("ResumeTask: 开始恢复任务, taskId=%s, phase=%s, status=%s",
+		taskID, article.Phase, article.Status)
+
+	// 4. 根据阶段决定恢复策略
+	switch article.Phase {
+	case model.PhaseTitleGenerating, model.PhaseTitleSelecting:
+		// 标题阶段失败 → 从头开始
+		_ = s.store.UpdateStatus(taskID, model.StatusProcessing, nil)
+		go s.ExecutePhase1Async(taskID, article.Topic, article.Style)
+
+	case model.PhaseOutlineGenerating, model.PhaseOutlineEditing:
+		// 标题已生成，大纲阶段 → 从 phase2 继续
+		_ = s.store.UpdateStatus(taskID, model.StatusProcessing, nil)
+		go s.ExecutePhase2Async(taskID)
+
+	case model.PhaseContentGenerating:
+		// 正文阶段 → 从 phase3 继续（编排器内部检查章节检查点）
+		_ = s.store.UpdateStatus(taskID, model.StatusProcessing, nil)
+		go s.ExecutePhase3Async(taskID)
+
+	default:
+		return common.ErrParams.WithMessage("未知的任务阶段: " + article.Phase)
+	}
+
+	// 推送恢复通知
+	s.sseManager.Send(taskID, map[string]interface{}{
+		"type":    common.SSEMsgTaskResumed,
+		"phase":   article.Phase,
+		"message": "任务已从中断点恢复，正在继续生成...",
+	})
+
+	log.Printf("ResumeTask: 恢复任务已触发, taskId=%s", taskID)
+	return nil
 }
 
 // processImageMethods 处理配图方式

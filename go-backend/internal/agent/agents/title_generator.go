@@ -52,6 +52,7 @@ func (a *TitleGeneratorAgent) Execute(ctx context.Context, state *aimodel.Articl
 	}()
 
 	prompt := strings.ReplaceAll(common.Agent1TitlePrompt, "{topic}", state.Topic)
+	prompt = strings.ReplaceAll(prompt, "{referenceMaterialsSection}", common.BuildTextOnlyReferenceSection(state.ReferenceMaterials))
 	prompt += a.getStylePrompt(state.Style)
 	agentLog.Prompt = &prompt
 

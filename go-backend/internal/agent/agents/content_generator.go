@@ -52,7 +52,8 @@ func NewContentAgentWithTool(
 
 // Execute 执行正文生成任务（eino ADK ChatModelAgent ReAct + 3 Tools）
 func (a *ContentAgentWithTool) Execute(ctx context.Context, state *aimodel.ArticleState) error {
-	log.Printf("ContentAgentWithTool 开始执行: mainTitle=%s", state.Title.MainTitle)
+	log.Printf("ContentAgentWithTool 开始执行: mainTitle=%s, hasImages=%v, refCount=%d",
+		state.Title.MainTitle, state.HasImageReferences, len(state.ReferenceMaterials))
 
 	startTime := time.Now()
 	agentLog := &aimodel.AgentLog{
@@ -81,6 +82,15 @@ func (a *ContentAgentWithTool) Execute(ctx context.Context, state *aimodel.Artic
 
 	prompt := userMessage
 	agentLog.Prompt = &prompt
+
+	// 构建消息列表（支持多模态）
+	msgs := a.buildMessages(state, instruction, userMessage)
+
+	// 当有图片参考时，由于 eino ADK 的 ChatModelAgent 可能不完全支持
+	// UserInputMultiContent，直接使用底层 Generate
+	if state.HasImageReferences && len(state.ReferenceMaterials) > 0 {
+		return a.executeMultimodal(ctx, state, msgs, agentLog)
+	}
 
 	// 创建 eino ADK ChatModelAgent（ReAct 模式，注册 3 个 Tool）
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
@@ -275,15 +285,147 @@ func (a *ContentAgentWithTool) buildInstruction(state *aimodel.ArticleState) str
 // buildUserMessage 构建用户消息
 func (a *ContentAgentWithTool) buildUserMessage(state *aimodel.ArticleState) string {
 	outlineJSON, _ := json.Marshal(state.Outline.Sections)
-	return fmt.Sprintf(`请根据以下大纲撰写文章：
+	base := fmt.Sprintf(`请根据以下大纲撰写文章：
 
 主标题：%s
 副标题：%s
-大纲：%s
-
-请按照推荐工作流程开始撰写：先写一个章节，核查事实，优化 SEO，然后继续下一个章节。`,
+大纲：%s`,
 		state.Title.MainTitle,
 		state.Title.SubTitle,
 		string(outlineJSON),
 	)
+
+	// 注入参考素材全文
+	refSection := common.BuildFullReferenceSection(state.ReferenceMaterials)
+	if refSection != "" {
+		base += refSection
+	}
+
+	// 注入图片参考说明
+	imageDesc := common.BuildReferenceImagesDesc(state.ReferenceMaterials)
+	if imageDesc != "" {
+		base += imageDesc
+	}
+
+	base += `
+
+请按照推荐工作流程开始撰写：先写一个章节，核查事实，优化 SEO，然后继续下一个章节。`
+
+	return base
+}
+
+// buildMessages 构建消息列表（支持多模态）
+func (a *ContentAgentWithTool) buildMessages(state *aimodel.ArticleState, instruction, userPrompt string) []*schema.Message {
+	var msgs []*schema.Message
+
+	// System 消息始终是纯文本
+	if instruction != "" {
+		msgs = append(msgs, schema.SystemMessage(instruction))
+	}
+
+	// User 消息：根据是否有图片参考决定格式
+	if state.HasImageReferences {
+		imageURLs := common.CollectImageURLs(state.ReferenceMaterials)
+		if len(imageURLs) > 0 {
+			msgs = append(msgs, buildMultimodalUserMessage(userPrompt, imageURLs))
+			return msgs
+		}
+	}
+
+	// 纯文本消息（保持原有方式）
+	msgs = append(msgs, schema.UserMessage(userPrompt))
+	return msgs
+}
+
+// executeMultimodal 多模态模式：直接使用 Generate（不使用 ReAct Tools 循环）
+// 当有图片参考时，先完成正文生成，后续通过 SEO 合并优化
+func (a *ContentAgentWithTool) executeMultimodal(
+	ctx context.Context,
+	state *aimodel.ArticleState,
+	msgs []*schema.Message,
+	agentLog *aimodel.AgentLog,
+) error {
+	log.Printf("ContentAgentWithTool: 进入多模态模式（跳过 ADK ReAct，使用直接 Generate）")
+
+	startTime := time.Now()
+
+	// 记录完整 prompt
+	promptBytes, _ := json.Marshal(msgs)
+	promptStr := string(promptBytes)
+	agentLog.Prompt = &promptStr
+
+	// 使用流式 Generate
+	streamReader, err := a.chatModel.Stream(ctx, msgs)
+	if err != nil {
+		agentLog.Status = "FAILED"
+		errMsg := fmt.Sprintf("多模态 Stream 调用失败: %v", err)
+		agentLog.ErrorMessage = &errMsg
+		return fmt.Errorf("multimodal stream failed: %w", err)
+	}
+
+	var contentBuilder strings.Builder
+	var lastChunk *schema.Message
+	for {
+		chunk, err := streamReader.Recv()
+		if err != nil {
+			break
+		}
+		text := chunk.Content
+		contentBuilder.WriteString(text)
+		lastChunk = chunk
+
+		if a.sseManager != nil {
+			a.sseManager.Send(state.TaskID, map[string]interface{}{
+				"type":    common.SSEMsgAgent3Streaming,
+				"content": text,
+			})
+		}
+	}
+
+	// 采集 Token 用量
+	if lastChunk != nil && lastChunk.ResponseMeta != nil && lastChunk.ResponseMeta.Usage != nil {
+		state.AddTokenUsage(lastChunk.ResponseMeta.Usage.PromptTokens,
+			lastChunk.ResponseMeta.Usage.CompletionTokens,
+			lastChunk.ResponseMeta.Usage.TotalTokens)
+	}
+
+	state.Content = contentBuilder.String()
+	agentLog.Status = "SUCCESS"
+	outputDataJSON, _ := json.Marshal(map[string]interface{}{
+		"contentLength": len(state.Content),
+		"message":       fmt.Sprintf("多模态模式：正文长度 %d 字符", len(state.Content)),
+		"durationMs":    int(time.Since(startTime).Milliseconds()),
+	})
+	outputDataStr := string(outputDataJSON)
+	agentLog.OutputData = &outputDataStr
+	log.Printf("ContentAgentWithTool：多模态正文生成成功, length=%d", len(state.Content))
+	return nil
+}
+
+// buildMultimodalUserMessage 构建"文本 + 多张图片"的用户消息
+func buildMultimodalUserMessage(textPrompt string, imageURLs []string) *schema.Message {
+	var parts []schema.MessageInputPart
+
+	parts = append(parts, schema.MessageInputPart{
+		Type: schema.ChatMessagePartTypeText,
+		Text: textPrompt,
+	})
+
+	for _, url := range imageURLs {
+		u := url
+		parts = append(parts, schema.MessageInputPart{
+			Type: schema.ChatMessagePartTypeImageURL,
+			Image: &schema.MessageInputImage{
+				MessagePartCommon: schema.MessagePartCommon{
+					URL: &u,
+				},
+				Detail: schema.ImageURLDetailHigh,
+			},
+		})
+	}
+
+	return &schema.Message{
+		Role:                  schema.User,
+		UserInputMultiContent: parts,
+	}
 }

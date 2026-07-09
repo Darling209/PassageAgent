@@ -57,6 +57,10 @@ const (
 
 	SSEMsgTaskResumed = "TASK_RESUMED" // 任务从检查点恢复
 
+	// === 多模态数据输入 SSE 消息类型 ===
+	SSEMsgFileProcessing = "FILE_PROCESSING" // 文件处理中
+	SSEMsgFileProcessed  = "FILE_PROCESSED"  // 文件处理完成
+
 	// === 升级：章节级并行 SSE 消息类型 ===
 	SSEMsgChapterPhaseStart     = "CHAPTER_PHASE_START"     // 进入章节并行生成阶段
 	SSEMsgChapterStart          = "CHAPTER_START"           // 单个章节开始生成

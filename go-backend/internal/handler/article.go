@@ -1,8 +1,11 @@
 package handler
 
 import (
+	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-contrib/sessions"
@@ -30,36 +33,94 @@ func NewArticleHandler(svc *service.ArticleService, userSvc *service.UserService
 	}
 }
 
-// Create 创建文章任务
+// Create 创建文章任务（支持 multipart/form-data 和 JSON 双模式）
 func (h *ArticleHandler) Create(c *gin.Context) {
-	var req model.CreateArticleRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusOK, common.Error(common.ErrParams))
-		return
-	}
+	contentType := c.GetHeader("Content-Type")
 
-	// 校验风格参数（允许为空）
-	if !common.IsValidArticleStyle(req.Style) {
-		c.JSON(http.StatusOK, common.Error(common.ErrParams.WithMessage("无效的文章风格")))
-		return
-	}
+	var topic, style string
+	var enabledImageMethods []string
+	var fileHeaders []*multipart.FileHeader
 
-	// 获取当前用户
-	session := sessions.Default(c)
-	user, err := h.userSvc.GetLoginUser(session)
-	if err != nil {
-		handleError(c, err)
-		return
-	}
+	if strings.HasPrefix(contentType, "multipart/form-data") {
+		// ====== 多模态模式：multipart 表单 ======
 
-	// 创建文章任务（包含配额检查）
-	taskID, err := h.svc.Create(user, &req)
-	if err != nil {
-		handleError(c, err)
-		return
-	}
+		// 1. 解析表单字段
+		topic = c.PostForm("topic")
+		style = c.PostForm("style")
+		methodsStr := c.PostForm("enabledImageMethods")
 
-	c.JSON(http.StatusOK, common.Success(taskID))
+		if methodsStr != "" {
+			if err := json.Unmarshal([]byte(methodsStr), &enabledImageMethods); err != nil {
+				c.JSON(http.StatusOK, common.Error(common.ErrParams.WithMessage("enabledImageMethods 格式错误")))
+				return
+			}
+		}
+
+		// 2. 获取上传的文件
+		form, err := c.MultipartForm()
+		if err != nil {
+			c.JSON(http.StatusOK, common.Error(common.ErrParams.WithMessage("文件解析失败: "+err.Error())))
+			return
+		}
+		fileHeaders = form.File["files"]
+
+		// 3. 校验 topic
+		if topic == "" {
+			c.JSON(http.StatusOK, common.Error(common.ErrParams.WithMessage("选题不能为空")))
+			return
+		}
+
+		// 4. 校验风格参数
+		if !common.IsValidArticleStyle(style) {
+			c.JSON(http.StatusOK, common.Error(common.ErrParams.WithMessage("无效的文章风格")))
+			return
+		}
+
+		// 5. 获取当前用户
+		session := sessions.Default(c)
+		user, err := h.userSvc.GetLoginUser(session)
+		if err != nil {
+			handleError(c, err)
+			return
+		}
+
+		// 6. 创建文章任务（包含参考文件处理）
+		taskID, err := h.svc.CreateWithFiles(user, topic, style, enabledImageMethods, fileHeaders)
+		if err != nil {
+			handleError(c, err)
+			return
+		}
+
+		c.JSON(http.StatusOK, common.Success(taskID))
+
+	} else {
+		// ====== 纯文本模式（向后兼容）：JSON ======
+		var req model.CreateArticleRequest
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusOK, common.Error(common.ErrParams))
+			return
+		}
+
+		if !common.IsValidArticleStyle(req.Style) {
+			c.JSON(http.StatusOK, common.Error(common.ErrParams.WithMessage("无效的文章风格")))
+			return
+		}
+
+		session := sessions.Default(c)
+		user, err := h.userSvc.GetLoginUser(session)
+		if err != nil {
+			handleError(c, err)
+			return
+		}
+
+		taskID, err := h.svc.Create(user, &req)
+		if err != nil {
+			handleError(c, err)
+			return
+		}
+
+		c.JSON(http.StatusOK, common.Success(taskID))
+	}
 }
 
 // GetProgress SSE 获取生成进度

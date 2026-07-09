@@ -105,6 +105,74 @@
                 </div>
               </div>
 
+              <!-- 参考文件上传 -->
+              <div class="file-upload-section">
+                <div class="section-header">
+                  <span class="section-title">参考素材</span>
+                  <span class="section-tip">（可选，上传参考资料帮助 AI 创作更精准的内容）</span>
+                </div>
+
+                <!-- 拖拽上传区域 -->
+                <a-upload-dragger
+                  v-model:fileList="fileList"
+                  :multiple="true"
+                  :max-count="MAX_FILE_COUNT"
+                  :before-upload="beforeFileUpload"
+                  :accept="acceptedFileTypes"
+                  :show-upload-list="false"
+                  :disabled="fileList.length >= MAX_FILE_COUNT"
+                  class="file-dragger"
+                  @change="handleFileChange"
+                >
+                  <div class="dragger-content">
+                    <p class="dragger-icon">
+                      <InboxOutlined />
+                    </p>
+                    <p class="dragger-text">点击或拖拽文件到此区域上传</p>
+                    <p class="dragger-hint">
+                      支持图片 (PNG/JPG/WebP/GIF)、文档 (DOCX/MD/TXT)、表格 (CSV/XLSX)
+                      <br />单个文件 ≤10MB，最多 {{ MAX_FILE_COUNT }} 个文件，总计 ≤50MB
+                    </p>
+                  </div>
+                </a-upload-dragger>
+
+                <!-- 已选文件列表 -->
+                <div v-if="fileList.length > 0" class="file-list">
+                  <div class="file-list-header">
+                    <span class="file-count">已选择 {{ fileList.length }}/{{ MAX_FILE_COUNT }} 个文件</span>
+                    <span class="file-total-size">总计 {{ formatFileSize(totalFileSize) }}</span>
+                    <a-button type="link" size="small" danger @click="clearAllFiles">清空全部</a-button>
+                  </div>
+                  <div
+                    v-for="file in fileList"
+                    :key="file.uid"
+                    :class="['file-item', { 'file-error': fileErrors[file.uid] }]"
+                  >
+                    <div class="file-item-info">
+                      <span :class="['file-type-badge', getFileCategory(file.name)?.toLowerCase()]">
+                        {{ FILE_TYPE_CONFIG[getFileCategory(file.name) ?? '']?.label || '文件' }}
+                      </span>
+                      <span class="file-name" :title="file.name">{{ file.name }}</span>
+                      <span class="file-size">{{ formatFileSize(file.size || 0) }}</span>
+                    </div>
+                    <div class="file-item-actions">
+                      <a-tag v-if="fileErrors[file.uid]" color="error" class="file-error-tag">
+                        {{ fileErrors[file.uid] }}
+                      </a-tag>
+                      <a-button
+                        type="text"
+                        danger
+                        size="small"
+                        @click="removeFile(file)"
+                        :disabled="isCreating"
+                      >
+                        <template #icon><DeleteOutlined /></template>
+                      </a-button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               <a-button
                 type="primary"
                 size="large"
@@ -578,7 +646,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onBeforeUnmount, onMounted, nextTick, computed } from 'vue'
+import { ref, reactive, onBeforeUnmount, onMounted, nextTick, computed } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { message } from 'ant-design-vue'
 import { useLoginUserStore } from '@/stores/loginUser'
@@ -602,9 +670,11 @@ import {
   WarningOutlined,
   CrownOutlined,
   FileTextOutlined,
-  ToolOutlined
+  ToolOutlined,
+  InboxOutlined,
+  DeleteOutlined
 } from '@ant-design/icons-vue'
-import { createArticle, confirmTitle, confirmOutline } from '@/api/articleController'
+import { createArticle, createArticleWithFiles, confirmTitle, confirmOutline } from '@/api/articleController'
 import { connectSSE, closeSSE, type SSEMessage } from '@/utils/sse'
 import { isAdmin as checkIsAdmin, isVip as checkIsVip, hasQuota as checkHasQuota } from '@/utils/permission'
 import { marked } from 'marked'
@@ -612,6 +682,17 @@ import TitleSelectingStage from './components/TitleSelectingStage.vue'
 import OutlineEditingStage from './components/OutlineEditingStage.vue'
 import ChapterCard from './components/ChapterCard.vue'
 import type { ChapterData } from './components/ChapterCard.vue'
+import {
+  MAX_FILE_COUNT,
+  MAX_FILE_SIZE,
+  MAX_TOTAL_FILE_SIZE,
+  SUPPORTED_FILE_TYPES,
+  FILE_TYPE_CONFIG,
+  getFileCategory,
+  isMimeTypeSupported,
+  formatFileSize,
+} from '@/constants/article'
+import type { UploadChangeParam, UploadFile } from 'ant-design-vue'
 
 const router = useRouter()
 const route = useRoute()
@@ -648,6 +729,105 @@ const currentPhase = ref<string>('INPUT')  // INPUT, TITLE_SELECTING, OUTLINE_ED
 const topic = ref('')
 const selectedStyle = ref('')  // 选中的文章风格（空字符串表示默认）
 const selectedImageMethods = ref<string[]>([])  // 选中的配图方式（空数组表示全部）
+
+// 参考文件相关状态
+const fileList = ref<UploadFile[]>([])
+const fileErrors = reactive<Record<string, string>>({})
+const acceptedFileTypes = computed(() => {
+  const types: string[] = []
+  for (const config of Object.values(SUPPORTED_FILE_TYPES)) {
+    types.push(...config.extensions.map(e => '.' + e.replace('.', '')))
+    types.push(...config.mimeTypes)
+  }
+  return types.join(',')
+})
+const totalFileSize = computed(() => {
+  return fileList.value.reduce((sum, f) => sum + (f.size || 0), 0)
+})
+
+// 文件上传前的校验
+const beforeFileUpload = (file: UploadFile): boolean => {
+  // 检查文件数量
+  if (fileList.value.length >= MAX_FILE_COUNT) {
+    fileErrors[file.uid] = `最多上传 ${MAX_FILE_COUNT} 个文件`
+    return false
+  }
+
+  // 检查文件类型
+  const category = getFileCategory(file.name)
+  if (!category) {
+    fileErrors[file.uid] = '不支持的文件类型'
+    return false
+  }
+
+  // 检查MIME类型
+  if (file.type && !isMimeTypeSupported(file.type)) {
+    fileErrors[file.uid] = `不支持的 MIME 类型: ${file.type}`
+    return false
+  }
+
+  // 检查文件大小
+  if ((file.size || 0) > MAX_FILE_SIZE) {
+    fileErrors[file.uid] = `文件过大（最大 ${formatFileSize(MAX_FILE_SIZE)}）`
+    return false
+  }
+
+  // 检查总大小
+  if (totalFileSize.value + (file.size || 0) > MAX_TOTAL_FILE_SIZE) {
+    fileErrors[file.uid] = `总文件大小超出限制（最大 ${formatFileSize(MAX_TOTAL_FILE_SIZE)}）`
+    return false
+  }
+
+  // 清除该文件的旧错误
+  delete fileErrors[file.uid]
+  return true
+}
+
+// 处理文件变更
+const handleFileChange = (info: UploadChangeParam) => {
+  // 过滤掉错误文件（已在上传前校验中处理）
+  const validFiles = info.fileList.filter(f => {
+    if (!getFileCategory(f.name) || fileErrors[f.uid]) {
+      return false
+    }
+    return true
+  })
+
+  // 清理被移除文件的错误信息
+  const validUids = new Set(validFiles.map(f => f.uid))
+  for (const uid of Object.keys(fileErrors)) {
+    if (!validUids.has(uid)) {
+      delete fileErrors[uid]
+    }
+  }
+
+  // 限制文件数量
+  if (validFiles.length > MAX_FILE_COUNT) {
+    message.warning(`最多只能上传 ${MAX_FILE_COUNT} 个文件`)
+    fileList.value = validFiles.slice(0, MAX_FILE_COUNT)
+    return
+  }
+
+  fileList.value = validFiles
+}
+
+// 移除单个文件
+const removeFile = (file: UploadFile) => {
+  const index = fileList.value.findIndex(f => f.uid === file.uid)
+  if (index > -1) {
+    fileList.value.splice(index, 1)
+  }
+  delete fileErrors[file.uid]
+}
+
+// 清空所有文件
+const clearAllFiles = () => {
+  fileList.value = []
+  for (const uid of Object.keys(fileErrors)) {
+    delete fileErrors[uid]
+  }
+}
+
 const isCreating = ref(false)
 const isCompleted = ref(false)
 const isStreaming = ref(false)
@@ -801,13 +981,41 @@ const startCreate = async () => {
   addLog('开始创建文章任务...', 'info')
 
   try {
-    // 创建任务
-    const res = await createArticle({
-      topic: topic.value,
-      style: selectedStyle.value || undefined,
-      enabledImageMethods: selectedImageMethods.value.length > 0 ? selectedImageMethods.value : undefined
-    })
-    const newTaskId = res.data.data
+    let newTaskId: string | undefined
+
+    // 如果有参考文件，使用 FormData 模式
+    if (fileList.value.length > 0) {
+      addLog(`正在上传 ${fileList.value.length} 个参考文件...`, 'info')
+
+      const formData = new FormData()
+      formData.append('topic', topic.value)
+      if (selectedStyle.value) {
+        formData.append('style', selectedStyle.value)
+      }
+      if (selectedImageMethods.value.length > 0) {
+        formData.append('enabledImageMethods', JSON.stringify(selectedImageMethods.value))
+      }
+
+      // 添加所有参考文件
+      for (const file of fileList.value) {
+        if (file.originFileObj) {
+          formData.append('files', file.originFileObj, file.name)
+        }
+      }
+
+      const res = await createArticleWithFiles(formData)
+      newTaskId = res.data.data
+      addLog('参考文件上传完成', 'success')
+    } else {
+      // 纯文本模式（向后兼容）
+      const res = await createArticle({
+        topic: topic.value,
+        style: selectedStyle.value || undefined,
+        enabledImageMethods: selectedImageMethods.value.length > 0 ? selectedImageMethods.value : undefined
+      })
+      newTaskId = res.data.data
+    }
+
     if (!newTaskId) {
       throw new Error('创建任务失败：未返回任务ID')
     }
@@ -880,6 +1088,16 @@ const handleSSEMessage = (msg: SSEMessage) => {
       currentPhase.value = 'TITLE_GENERATING'
       currentStep.value = 1
       addLog('智能体1：标题方案生成完成', 'success')
+      break
+
+    case 'FILE_PROCESSING':
+      // 参考文件处理进度
+      addLog(`参考文件处理: ${msg.message || '处理中...'}`, 'info')
+      break
+
+    case 'REFERENCE_MATERIALS_READY':
+      // 参考素材准备完成
+      addLog(`参考素材已就绪（共 ${msg.fileCount || 0} 个文件），已注入生成流程`, 'success')
       break
 
     case 'TITLES_GENERATED':
@@ -1144,6 +1362,7 @@ const resetCreate = () => {
   currentPhase.value = 'INPUT'
   topic.value = ''
   selectedStyle.value = ''
+  selectedImageMethods.value = []
   titleOptions.value = []
   outline.value = []
   isCreating.value = false
@@ -1159,6 +1378,10 @@ const resetCreate = () => {
   chapterStates.value = new Map()
   isChapterParallelMode.value = false
   generationStats.value = null
+  fileList.value = []
+  for (const uid of Object.keys(fileErrors)) {
+    delete fileErrors[uid]
+  }
   article.value = {
     mainTitle: '',
     subTitle: '',
@@ -1553,6 +1776,158 @@ onBeforeUnmount(() => {
       text-decoration: underline;
     }
   }
+}
+
+/* === 参考文件上传样式 === */
+.file-upload-section {
+  padding: 16px;
+  background: var(--color-background-secondary);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border-light);
+}
+
+.file-dragger {
+  :deep(.ant-upload-drag) {
+    border: 2px dashed var(--color-border);
+    border-radius: var(--radius-lg);
+    background: white;
+    transition: all var(--transition-normal);
+
+    &:hover {
+      border-color: var(--color-primary);
+      background: rgba(34, 197, 94, 0.02);
+    }
+  }
+}
+
+.dragger-content {
+  padding: 16px 0;
+}
+
+.dragger-icon {
+  font-size: 36px;
+  color: var(--color-primary);
+  margin-bottom: 8px;
+}
+
+.dragger-text {
+  font-size: 14px;
+  color: var(--color-text);
+  margin: 0 0 4px;
+  font-weight: 500;
+}
+
+.dragger-hint {
+  font-size: 12px;
+  color: var(--color-text-muted);
+  margin: 0;
+  line-height: 1.6;
+}
+
+/* 已选文件列表 */
+.file-list {
+  margin-top: 12px;
+  background: white;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--color-border-light);
+  overflow: hidden;
+}
+
+.file-list-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--color-background-secondary);
+  border-bottom: 1px solid var(--color-border-light);
+}
+
+.file-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--color-text);
+}
+
+.file-total-size {
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+.file-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--color-border-light);
+  transition: background var(--transition-fast);
+
+  &:last-child {
+    border-bottom: none;
+  }
+
+  &:hover {
+    background: var(--color-background-secondary);
+  }
+
+  &.file-error {
+    background: rgba(255, 77, 79, 0.04);
+  }
+}
+
+.file-item-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+}
+
+.file-type-badge {
+  flex-shrink: 0;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  font-weight: 600;
+  color: white;
+
+  &.image {
+    background: #3B82F6;
+  }
+
+  &.document {
+    background: #22C55E;
+  }
+
+  &.table {
+    background: #F59E0B;
+  }
+}
+
+.file-name {
+  flex: 1;
+  font-size: 13px;
+  color: var(--color-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-size {
+  flex-shrink: 0;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+.file-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  margin-left: 8px;
+}
+
+.file-error-tag {
+  font-size: 11px;
 }
 
 /* 创作进行中 */

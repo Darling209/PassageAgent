@@ -41,6 +41,7 @@ ai:
   dashscope:
     api_key: ""  # ⚠️ 必需：https://bailian.console.aliyun.com/
     model: "qwen-plus"
+    multimodal_model: "qwen3-vl-plus"  # 多模态模型（Qwen3-VL 最新旗舰）
 
 # 智能体编排配置（第9期新增）
 agent:
@@ -98,6 +99,30 @@ stripe:
   webhook_secret: "whsec_your_webhook_secret"  # Webhook 签名密钥
   success_url: "http://localhost:5173/vip?success=true"  # 支付成功回调 URL
   cancel_url: "http://localhost:5173/vip?cancelled=true"  # 支付取消回调 URL
+
+# 文件上传配置（多模态数据输入功能）
+file_upload:
+  max_file_size: 10485760       # 单文件最大 10MB
+  max_total_size: 52428800      # 单次请求总计最大 50MB
+  max_files: 10                 # 单任务关联文件数上限
+  allowed_image_types:          # 允许的图片 MIME 类型
+    - "image/png"
+    - "image/jpeg"
+    - "image/webp"
+    - "image/gif"
+  allowed_document_exts:        # 允许的文档扩展名
+    - ".docx"
+    - ".md"
+    - ".txt"
+  allowed_table_exts:           # 允许的表格扩展名
+    - ".csv"
+    - ".xlsx"
+  temp_dir: "./uploads/ref"     # 临时文件目录（COS 降级时使用）
+  expire_after_complete: 1      # 任务完成后过期小时数
+  expire_after_failed: 24       # 任务失败后过期小时数
+  expire_after_pending: 30      # PENDING 超时分钟数
+  expired_db_retain_days: 7     # EXPIRED 状态 DB 记录保留天数
+  cleanup_interval_min: 10      # 清理任务间隔分钟数
 
 # 日志配置
 log:

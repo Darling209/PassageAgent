@@ -30,6 +30,7 @@ services:
       - ../sql/add_phase_fields.sql:/docker-entrypoint-initdb.d/03_add_phase_fields.sql:ro
       - ../sql/add_article_style.sql:/docker-entrypoint-initdb.d/04_add_article_style.sql:ro
       - ../sql/add_vip_payment.sql:/docker-entrypoint-initdb.d/05_add_vip_payment.sql:ro
+      - ../sql/add_reference_files.sql:/docker-entrypoint-initdb.d/06_add_reference_files.sql:ro
     networks:
       - app-network
     healthcheck:

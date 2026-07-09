@@ -1,10 +1,12 @@
-package service
+﻿package service
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
+	"mime/multipart"
 	"strings"
 	"time"
 
@@ -25,6 +27,7 @@ type ArticleService struct {
 	quotaSvc      *QuotaService
 	sseManager    *common.SSEManager
 	checkpointSvc *CheckpointService    // 检查点服务
+	fileService   *FileService          // 文件管理服务
 }
 
 // AgentOrchestrator 智能体编排器接口（用于依赖注入）
@@ -43,6 +46,7 @@ func NewArticleService(
 	quotaSvc *QuotaService,
 	sseManager *common.SSEManager,
 	checkpointSvc *CheckpointService,
+	fileService *FileService,
 ) *ArticleService {
 	return &ArticleService{
 		store:         st,
@@ -52,6 +56,7 @@ func NewArticleService(
 		quotaSvc:      quotaSvc,
 		sseManager:    sseManager,
 		checkpointSvc: checkpointSvc,
+		fileService:   fileService,
 	}
 }
 
@@ -102,9 +107,76 @@ func (s *ArticleService) Create(user *model.User, req *model.CreateArticleReques
 	}
 
 	// 异步执行阶段1：生成标题方案
-	go s.ExecutePhase1Async(taskID, req.Topic, req.Style)
+	go s.ExecutePhase1Async(taskID, req.Topic, req.Style, nil)
 
 	log.Printf("文章任务已创建, taskId=%s, userId=%d, style=%s", taskID, user.ID, req.Style)
+	return taskID, nil
+}
+
+// CreateWithFiles 创建文章任务（支持参考文件）
+func (s *ArticleService) CreateWithFiles(
+	user *model.User,
+	topic, style string,
+	enabledImageMethods []string,
+	fileHeaders []*multipart.FileHeader,
+) (string, error) {
+	if topic == "" {
+		return "", common.ErrParams.WithMessage("选题不能为空")
+	}
+
+	// 处理配图方式
+	finalImageMethods := s.processImageMethods(enabledImageMethods, user)
+	if err := s.validateImageMethods(finalImageMethods, user); err != nil {
+		return "", err
+	}
+
+	// 检查并消耗配额（仅文章生成消耗配额，文件上传不消耗）
+	if err := s.quotaSvc.CheckAndConsumeQuota(user); err != nil {
+		return "", err
+	}
+
+	// 生成任务 ID
+	taskID := uuid.NewString()
+
+	// 处理参考文件（上传 COS + 解析）
+	var referenceMaterials []model.ReferenceMaterial
+	if len(fileHeaders) > 0 && s.fileService != nil {
+		materials, err := s.fileService.ProcessUploadedFiles(taskID, user.ID, fileHeaders)
+		if err != nil {
+			return "", fmt.Errorf("处理参考文件失败: %w", err)
+		}
+		referenceMaterials = materials
+	}
+
+	// 将 enabledImageMethods 转为 JSON
+	var methodsJSON *string
+	if len(finalImageMethods) > 0 {
+		methodsBytes, _ := json.Marshal(finalImageMethods)
+		methodsStr := string(methodsBytes)
+		methodsJSON = &methodsStr
+	}
+
+	// 创建文章记录
+	article := &model.Article{
+		TaskID:              taskID,
+		UserID:              user.ID,
+		Topic:               topic,
+		Style:               style,
+		EnabledImageMethods: methodsJSON,
+		Status:              model.StatusPending,
+		Phase:               model.PhasePending,
+		CreateTime:          time.Now(),
+	}
+
+	if err := s.store.Create(article); err != nil {
+		return "", common.ErrOperation
+	}
+
+	// 异步执行阶段1：生成标题方案（带参考素材）
+	go s.ExecutePhase1Async(taskID, topic, style, referenceMaterials)
+
+	log.Printf("文章任务已创建（含参考文件）, taskId=%s, userId=%d, style=%s, files=%d",
+		taskID, user.ID, style, len(referenceMaterials))
 	return taskID, nil
 }
 
@@ -189,22 +261,33 @@ func (s *ArticleService) Delete(id int64, userID int64, isAdmin bool) error {
 }
 
 // ExecutePhase1Async 阶段1：异步生成标题方案
-func (s *ArticleService) ExecutePhase1Async(taskID, topic, style string) {
+func (s *ArticleService) ExecutePhase1Async(taskID, topic, style string, referenceMaterials []model.ReferenceMaterial) {
 	useOrchestrator := s.cfg.Agent.Orchestrator.Enabled
-	log.Printf("阶段1异步任务开始, taskId=%s, topic=%s, style=%s, 使用多智能体编排=%v",
-		taskID, topic, style, useOrchestrator)
+	log.Printf("阶段1异步任务开始, taskId=%s, topic=%s, style=%s, 使用多智能体编排=%v, 参考文件数=%d",
+		taskID, topic, style, useOrchestrator, len(referenceMaterials))
 
 	// 更新状态和阶段
 	_ = s.store.UpdateStatus(taskID, model.StatusProcessing, nil)
 	_ = s.UpdatePhase(taskID, model.PhaseTitleGenerating)
 
+	// 检查是否有图片参考
+	hasImageRefs := false
+	for _, m := range referenceMaterials {
+		if m.FileType == model.FileTypeImage {
+			hasImageRefs = true
+			break
+		}
+	}
+
 	// 创建状态对象
 	state := &model.ArticleState{
-		TaskID:    taskID,
-		Topic:     topic,
-		Style:     style,
-		Phase:     model.PhaseTitleGenerating,
-		StartTime: time.Now().UnixMilli(),
+		TaskID:              taskID,
+		Topic:               topic,
+		Style:               style,
+		Phase:               model.PhaseTitleGenerating,
+		ReferenceMaterials:  referenceMaterials,
+		HasImageReferences:  hasImageRefs,
+		StartTime:           time.Now().UnixMilli(),
 	}
 
 	// 执行智能体1：生成标题方案（根据配置选择执行方式）
@@ -273,12 +356,17 @@ func (s *ArticleService) ExecutePhase2Async(taskID string) {
 	// 更新阶段
 	_ = s.UpdatePhase(taskID, model.PhaseOutlineGenerating)
 
+	// 加载参考素材
+	referenceMaterials, hasImageRefs := s.loadReferenceMaterials(taskID)
+
 	// 创建状态对象
 	state := &model.ArticleState{
-		TaskID:          taskID,
-		Style:           article.Style,
-		UserDescription: "",
-		Phase:           model.PhaseOutlineGenerating,
+		TaskID:              taskID,
+		Style:               article.Style,
+		UserDescription:     "",
+		Phase:               model.PhaseOutlineGenerating,
+		ReferenceMaterials:  referenceMaterials,
+		HasImageReferences:  hasImageRefs,
 	}
 
 	if article.UserDescription != nil {
@@ -353,15 +441,20 @@ func (s *ArticleService) ExecutePhase3Async(taskID string) {
 		return
 	}
 
+	// 加载参考素材
+	referenceMaterials, hasImageRefs := s.loadReferenceMaterials(taskID)
+
 	// 更新阶段
 	_ = s.UpdatePhase(taskID, model.PhaseContentGenerating)
 
 	// 创建状态对象
 	state := &model.ArticleState{
-		TaskID:    taskID,
-		Style:     article.Style,
-		Phase:     model.PhaseContentGenerating,
-		StartTime: article.CreateTime.UnixMilli(),
+		TaskID:              taskID,
+		Style:               article.Style,
+		Phase:               model.PhaseContentGenerating,
+		ReferenceMaterials:  referenceMaterials,
+		HasImageReferences:  hasImageRefs,
+		StartTime:           article.CreateTime.UnixMilli(),
 	}
 
 	// 从数据库获取允许的配图方式
@@ -600,9 +693,12 @@ func (s *ArticleService) AiModifyOutline(taskID, modifySuggestion string, user *
 		}
 	}
 
+	// 加载参考素材
+	refMaterials, _ := s.loadReferenceMaterials(taskID)
+
 	// 调用智能体修改大纲
 	ctx := context.Background()
-	modifiedOutline, err := s.agentSvc.AiModifyOutline(ctx, taskID, *article.MainTitle, *article.SubTitle, currentOutline, modifySuggestion)
+	modifiedOutline, err := s.agentSvc.AiModifyOutline(ctx, taskID, *article.MainTitle, *article.SubTitle, currentOutline, modifySuggestion, refMaterials)
 	if err != nil {
 		return nil, common.ErrOperation.WithMessage("AI修改大纲失败: " + err.Error())
 	}
@@ -679,7 +775,8 @@ func (s *ArticleService) ResumeTask(taskID string, userID int64, isAdmin bool) e
 	case model.PhaseTitleGenerating, model.PhaseTitleSelecting:
 		// 标题阶段失败 → 从头开始
 		_ = s.store.UpdateStatus(taskID, model.StatusProcessing, nil)
-		go s.ExecutePhase1Async(taskID, article.Topic, article.Style)
+		refMaterials, _ := s.loadReferenceMaterials(taskID)
+			go s.ExecutePhase1Async(taskID, article.Topic, article.Style, refMaterials)
 
 	case model.PhaseOutlineGenerating, model.PhaseOutlineEditing:
 		// 标题已生成，大纲阶段 → 从 phase2 继续
@@ -748,6 +845,39 @@ func (s *ArticleService) validateImageMethods(methods []string, user *model.User
 	}
 
 	return nil
+}
+
+// loadReferenceMaterials 从数据库加载任务的参考素材
+func (s *ArticleService) loadReferenceMaterials(taskID string) ([]model.ReferenceMaterial, bool) {
+	if s.fileService == nil {
+		return nil, false
+	}
+
+	files, err := s.fileService.ListTaskFiles(taskID, 0, true) // isAdmin=true 内部使用
+	if err != nil {
+		log.Printf("加载参考素材失败 [%s]: %v", taskID, err)
+		return nil, false
+	}
+
+	var materials []model.ReferenceMaterial
+	hasImage := false
+	for _, f := range files {
+		m := model.ReferenceMaterial{
+			FileID:   f.FileID,
+			FileName: f.FileName,
+			FileType: f.FileType,
+		}
+		if f.FileType == model.FileTypeImage {
+			m.ImageURL = f.CosURL
+			hasImage = true
+		}
+		if f.ParsedText != nil {
+			m.ParsedText = *f.ParsedText
+		}
+		materials = append(materials, m)
+	}
+
+	return materials, hasImage
 }
 
 // isVipOrAdmin 判断是否为 VIP 或管理员

@@ -26,6 +26,7 @@ type App struct {
 	// Handlers
 	UserHandler       *handler.UserHandler
 	ArticleHandler    *handler.ArticleHandler
+	FileHandler       *handler.FileHandler
 	HealthHandler     *handler.HealthHandler
 	PaymentHandler    *handler.PaymentHandler
 	WebhookHandler    *handler.WebhookHandler
@@ -55,6 +56,7 @@ func New(cfg *config.Config) (*App, error) {
 	paymentStore := store.NewPaymentStore(db)
 	agentLogStore := store.NewAgentLogStore(db)
 	checkpointStore := store.NewCheckpointStore(db)
+	referenceFileStore := store.NewReferenceFileStore(db)
 
 	// SSE 管理器
 	sseManager := common.NewSSEManager()
@@ -129,6 +131,9 @@ func New(cfg *config.Config) (*App, error) {
 
 	log.Printf("智能体编排器初始化完成（eino 框架），启用状态: %v", cfg.Agent.Orchestrator.Enabled)
 
+	// 文件管理服务
+	fileService := service.NewFileService(cosService, referenceFileStore, &cfg.FileUpload)
+
 	articleService := service.NewArticleService(
 		articleStore,
 		agentService,
@@ -137,6 +142,7 @@ func New(cfg *config.Config) (*App, error) {
 		quotaService,
 		sseManager,
 		checkpointService,
+		fileService,
 	)
 
 	// 创建并启动孤儿任务恢复调度器
@@ -145,12 +151,18 @@ func New(cfg *config.Config) (*App, error) {
 	orphanRecovery.ScanNow() // 服务启动时立即全量扫描一次
 	log.Println("孤儿任务恢复调度器已启动")
 
+	// 创建并启动文件清理调度器
+	fileCleanup := service.NewFileCleanupScheduler(fileService, referenceFileStore, articleService, &cfg.FileUpload)
+	go fileCleanup.Start(context.Background())
+	log.Println("文件清理调度器已启动")
+
 	// 支付服务
 	paymentService := service.NewPaymentService(&cfg.Stripe, userStore, paymentStore, db)
 
 	// 处理器层
 	userHandler := handler.NewUserHandler(userService)
 	articleHandler := handler.NewArticleHandler(articleService, userService, agentLogService, sseManager)
+	fileHandler := handler.NewFileHandler(fileService, userService, articleService)
 	healthHandler := handler.NewHealthHandler()
 	paymentHandler := handler.NewPaymentHandler(paymentService)
 	webhookHandler := handler.NewWebhookHandler(paymentService)
@@ -162,6 +174,7 @@ func New(cfg *config.Config) (*App, error) {
 		RedisClient:       redisClient,
 		UserHandler:       userHandler,
 		ArticleHandler:    articleHandler,
+		FileHandler:       fileHandler,
 		HealthHandler:     healthHandler,
 		PaymentHandler:    paymentHandler,
 		WebhookHandler:    webhookHandler,

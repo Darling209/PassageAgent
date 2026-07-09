@@ -6,6 +6,7 @@ const Agent1TitlePrompt = `你是一位爆款文章标题专家,擅长创作吸�
 
 根据以下选题,生成 3-5 个爆款文章标题方案:
 选题：{topic}
+{referenceMaterialsSection}
 
 要求:
 1. 每个方案包含主标题和副标题
@@ -14,6 +15,7 @@ const Agent1TitlePrompt = `你是一位爆款文章标题专家,擅长创作吸�
 4. 标题要简洁有力,不超过30字
 5. 不同方案要有不同的切入角度
 6. 符合新媒体爆款文章的风格
+7. 如果提供了参考素材，标题应精准反映参考素材中的内容，确保标题与文章主题高度相关
 
 请直接返回 JSON 格式,不要有其他内容:
 [
@@ -35,14 +37,17 @@ const Agent2OutlinePrompt = `你是一位专业的文章策划师,擅长设计�
 
 根据以下标题,生成文章大纲:
 主标题：{mainTitle}
+
 副标题：{subTitle}
 {descriptionSection}
+{referenceMaterialsSection}
 
 要求:
 1. 大纲要有清晰的逻辑结构
 2. 包含开头引入、核心观点(3-5个)、结尾升华
 3. 每个章节要有明确的标题和核心要点(2-3个)
 4. 适合2000字左右的文章
+5. 如果提供了参考素材，大纲结构应围绕参考素材的核心内容展开，确保章节主题与参考资料紧密相关
 
 请直接返回 JSON 格式,不要有其他内容:
 {
@@ -65,8 +70,10 @@ const Agent3ContentPrompt = `你是一位资深的内容创作者,擅长撰写�
 
 根据以下大纲,创作文章正文:
 主标题：{mainTitle}
+
 副标题：{subTitle}
 大纲：
+{referenceMaterialsFullSection}
 {outline}
 {searchResultsSection}
 
@@ -143,6 +150,7 @@ contentWithPlaceholders 字段只能包含"原始文章正文 + 占位符"，禁
 const Agent4ImageRequirementsUserPrompt = `请分析以下文章，在合适位置插入图片占位符，并给出配图需求。
 
 主标题：{mainTitle}
+
 正文：
 {content}`
 
@@ -182,9 +190,11 @@ const AiModifyOutlinePrompt = `你是一位专业的文章策划师,擅长根据
 
 当前文章信息：
 主标题：{mainTitle}
+
 副标题：{subTitle}
 
 当前大纲：
+{referenceMaterialsFullSection}
 {currentOutline}
 
 用户修改建议：
@@ -207,6 +217,43 @@ const AiModifyOutlinePrompt = `你是一位专业的文章策划师,擅长根据
     }
   ]
 }`
+
+// ========== 多模态参考素材 Prompt 模板 ==========
+
+// ReferenceMaterialsSection 参考素材注入模板（用于 Phase1/Phase2 纯文本阶段）
+const ReferenceMaterialsSection = `
+
+【用户提供的参考素材】以下是用户上传的参考资料摘要，请在创作中充分参考：
+{referenceMaterials}
+
+要求：
+- 如果参考素材中有具体的数据、案例、观点，应在文章中合理引用
+- 参考素材的风格和语调可作为文章风格的参考
+- 不要直接复制粘贴参考素材的内容，要进行加工和再创作
+- 如果参考素材中的信息与你的知识冲突，优先采用用户提供的资料
+- 在处理表格数据时，可以提取关键数字和趋势进行解读`
+
+// ReferenceMaterialsFullSection 参考素材全文（用于 Phase3 正文阶段）
+const ReferenceMaterialsFullSection = `
+
+【用户提供的参考素材 — 全文】以下是用户上传的完整参考资料，请在撰写正文时充分参考：
+{referenceMaterialsFull}
+
+要求：
+- 文章中应引用参考素材中的真实数据、案例和观点
+- 对表格数据进行分析和解读，提取有洞察力的发现
+- 保持文章原创性，对参考素材进行再创作而非直接复制
+- 引用具体数据时保持准确性`
+
+// ReferenceImagesPrompt 参考图片说明文本（追加到多模态消息的 text 部分）
+const ReferenceImagesPrompt = `
+
+【用户提供了 %d 张参考图片（见上方的图片附件）】
+请仔细观察这些图片，理解其内容，在创作中参考图片信息：
+- 如果图片包含图表/数据，请在文章中分析和引用
+- 如果图片展示场景/产品，请在文章中进行描述
+- 如果图片是示意图/流程图，请理解其逻辑并在文章中阐述
+- 参考图片的视觉风格可作为文章配图的参考方向`
 
 // 文章风格提示词
 

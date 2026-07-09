@@ -76,6 +76,34 @@ export async function createArticle(
   })
 }
 
+/** 创建文章任务（支持文件上传） POST /article/create (multipart/form-data) */
+export async function createArticleWithFiles(
+  formData: FormData,
+  options?: { [key: string]: any }
+) {
+  return request<API.BaseResponseString>('/article/create', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'multipart/form-data',
+    },
+    data: formData,
+    ...(options || {}),
+  })
+}
+
+/** 获取任务关联的参考文件列表 GET /article/${param0}/files */
+export async function getTaskFiles(
+  params: { taskId: string },
+  options?: { [key: string]: any }
+) {
+  const { taskId, ...queryParams } = params
+  return request<API.BaseResponseTaskFilesResponse>(`/article/${taskId}/files`, {
+    method: 'GET',
+    params: { ...queryParams },
+    ...(options || {}),
+  })
+}
+
 /** 删除文章 POST /article/delete */
 export async function deleteArticle(body: API.DeleteRequest, options?: { [key: string]: any }) {
   return request<API.BaseResponseBoolean>('/article/delete', {

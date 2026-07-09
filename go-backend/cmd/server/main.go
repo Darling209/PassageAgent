@@ -92,8 +92,17 @@ func main() {
 			article.GET("/progress/:taskId", application.ArticleHandler.GetProgress)
 			article.GET("/execution-logs/:taskId", application.ArticleHandler.GetExecutionLogs)
 			article.GET("/:taskId", userAuth, application.ArticleHandler.Get)
+			article.GET("/:taskId/files", userAuth, application.FileHandler.ListByTask)
 			article.POST("/list", userAuth, application.ArticleHandler.List)
 			article.POST("/delete", userAuth, application.ArticleHandler.Delete)
+		}
+
+		// 文件路由（需要登录）
+		file := api.Group("/file")
+		file.Use(userAuth)
+		{
+			file.GET("/:fileId", application.FileHandler.Get)
+			file.DELETE("/:fileId", application.FileHandler.Delete)
 		}
 
 		// 支付路由（需要登录）

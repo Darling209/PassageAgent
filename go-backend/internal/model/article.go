@@ -149,6 +149,10 @@ type ArticleState struct {
 	// ChapterContexts 各章节的上下文信息（用于连贯性注入），key = section序号
 	ChapterContexts map[int]string `json:"chapterContexts,omitempty"`
 
+	// === 参考文件相关 [NEW] ===
+	ReferenceMaterials []ReferenceMaterial `json:"referenceMaterials,omitempty"` // 解析后的参考素材
+	HasImageReferences bool                `json:"hasImageReferences"`           // 是否包含图片参考
+
 	// === 运行时统计采集 ===
 	StartTime             int64           `json:"-"` // 文章生成开始时间（UnixMillis）
 	TotalPromptTokens     int             `json:"-"` // 提示词 Token 累计

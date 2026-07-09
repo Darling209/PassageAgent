@@ -62,6 +62,42 @@ func (s *CosService) UploadImageData(imageData *model.ImageData, folder string) 
 	return "", fmt.Errorf("ImageData 无数据")
 }
 
+// UploadBytes 上传原始字节数据到 COS（用于参考文件上传）
+func (s *CosService) UploadBytes(data []byte, mimeType, fileName, folder string) (string, error) {
+	if len(data) == 0 {
+		return "", fmt.Errorf("字节数据为空")
+	}
+
+	fullName := folder + "/" + fileName
+
+	ctx := context.Background()
+	reader := bytes.NewReader(data)
+
+	_, err := s.client.Object.Put(ctx, fullName, reader, &cos.ObjectPutOptions{
+		ObjectPutHeaderOptions: &cos.ObjectPutHeaderOptions{
+			ContentType:   mimeType,
+			ContentLength: int64(len(data)),
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("上传到COS失败: %w", err)
+	}
+
+	cosURL := s.buildCosURL(fullName)
+	log.Printf("参考文件上传成功, size=%d bytes, url=%s", len(data), cosURL)
+	return cosURL, nil
+}
+
+// DeleteObject 删除 COS 对象
+func (s *CosService) DeleteObject(fileName string) error {
+	ctx := context.Background()
+	_, err := s.client.Object.Delete(ctx, fileName)
+	if err != nil {
+		return fmt.Errorf("删除 COS 对象失败: %w", err)
+	}
+	return nil
+}
+
 // uploadBytes 上传字节数据到 COS
 func (s *CosService) uploadBytes(data []byte, mimeType, folder string) (string, error) {
 	if len(data) == 0 {

@@ -40,6 +40,7 @@ func (s *ArticleAgentService) agent2GenerateOutlineStream(ctx context.Context, s
 	prompt := strings.ReplaceAll(common.Agent2OutlinePrompt, "{mainTitle}", state.Title.MainTitle)
 	prompt = strings.ReplaceAll(prompt, "{subTitle}", state.Title.SubTitle)
 	prompt = strings.ReplaceAll(prompt, "{descriptionSection}", descriptionSection)
+	prompt = strings.ReplaceAll(prompt, "{referenceMaterialsSection}", common.BuildTextOnlyReferenceSection(state.ReferenceMaterials))
 	prompt += s.getStylePrompt(state.Style)
 	agentLog.Prompt = &prompt
 

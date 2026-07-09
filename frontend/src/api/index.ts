@@ -5,12 +5,14 @@
 import * as userController from './userController'
 import * as paymentController from './paymentController'
 import * as articleController from './articleController'
+import * as fileController from './fileController'
 import * as statisticsController from './statisticsController'
 import * as healthController from './healthController'
 export default {
   userController,
   paymentController,
   articleController,
+  fileController,
   statisticsController,
   healthController,
 }

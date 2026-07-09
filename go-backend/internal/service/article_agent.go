@@ -143,6 +143,7 @@ func (s *ArticleAgentService) Execute(ctx context.Context, state *aimodel.Articl
 // agent1GenerateTitle 智能体1：生成标题（使用 eino）
 func (s *ArticleAgentService) agent1GenerateTitle(ctx context.Context, state *aimodel.ArticleState) error {
 	prompt := strings.ReplaceAll(common.Agent1TitlePrompt, "{topic}", state.Topic)
+	prompt = strings.ReplaceAll(prompt, "{referenceMaterialsSection}", common.BuildTextOnlyReferenceSection(state.ReferenceMaterials))
 
 	log.Printf("智能体1：发送请求到 LLM, promptLength=%d", len(prompt))
 
@@ -258,6 +259,7 @@ func (s *ArticleAgentService) agent3GenerateContent(ctx context.Context, state *
 	prompt = strings.ReplaceAll(prompt, "{subTitle}", state.Title.SubTitle)
 	prompt = strings.ReplaceAll(prompt, "{outline}", string(outlineJSON))
 	prompt = strings.ReplaceAll(prompt, "{searchResultsSection}", s.buildSearchResultsSection(state.SearchResults))
+	prompt = strings.ReplaceAll(prompt, "{referenceMaterialsFullSection}", common.BuildFullReferenceSection(state.ReferenceMaterials))
 	agentLog.Prompt = &prompt
 
 	// 使用 eino Stream API 进行流式生成
@@ -671,6 +673,7 @@ func (s *ArticleAgentService) agent1GenerateTitleOptions(ctx context.Context, st
 	}()
 
 	prompt := strings.ReplaceAll(common.Agent1TitlePrompt, "{topic}", state.Topic)
+	prompt = strings.ReplaceAll(prompt, "{referenceMaterialsSection}", common.BuildTextOnlyReferenceSection(state.ReferenceMaterials))
 	prompt += s.getStylePrompt(state.Style)
 	agentLog.Prompt = &prompt
 
@@ -717,7 +720,7 @@ func (s *ArticleAgentService) agent1GenerateTitleOptions(ctx context.Context, st
 }
 
 // AiModifyOutline AI 修改大纲（使用 eino）
-func (s *ArticleAgentService) AiModifyOutline(ctx context.Context, taskID, mainTitle, subTitle string, currentOutline []aimodel.OutlineSection, modifySuggestion string) ([]aimodel.OutlineSection, error) {
+func (s *ArticleAgentService) AiModifyOutline(ctx context.Context, taskID, mainTitle, subTitle string, currentOutline []aimodel.OutlineSection, modifySuggestion string, referenceMaterials []aimodel.ReferenceMaterial) ([]aimodel.OutlineSection, error) {
 	startTime := time.Now()
 	agentLog := &aimodel.AgentLog{
 		TaskID:    taskID,
@@ -746,6 +749,7 @@ func (s *ArticleAgentService) AiModifyOutline(ctx context.Context, taskID, mainT
 	prompt = strings.ReplaceAll(prompt, "{subTitle}", subTitle)
 	prompt = strings.ReplaceAll(prompt, "{currentOutline}", string(currentOutlineJSON))
 	prompt = strings.ReplaceAll(prompt, "{modifySuggestion}", modifySuggestion)
+	prompt = strings.ReplaceAll(prompt, "{referenceMaterialsFullSection}", common.BuildFullReferenceSection(referenceMaterials))
 	agentLog.Prompt = &prompt
 
 	msg, err := s.chatModel.Generate(ctx, []*schema.Message{

@@ -48,7 +48,41 @@
             </div>
           </div>
 
-          <a-divider />
+          <!-- 参考文件列表 -->
+          <div v-if="taskFiles.length > 0" class="reference-files-section">
+            <div class="ref-files-header" @click="showReferenceFiles = !showReferenceFiles">
+              <h2 class="section-title">
+                <PaperClipOutlined class="section-icon" />
+                参考素材
+                <a-tag class="file-count-tag">{{ taskFiles.length }} 个文件</a-tag>
+              </h2>
+              <span :class="['toggle-arrow', { expanded: showReferenceFiles }]">▼</span>
+            </div>
+            <Transition name="expand">
+              <div v-show="showReferenceFiles" class="ref-files-list">
+                <div
+                  v-for="file in taskFiles"
+                  :key="file.fileId"
+                  class="ref-file-item"
+                >
+                  <div class="ref-file-icon">
+                    <component :is="getFileTypeIcon(file.fileType || '')" />
+                  </div>
+                  <div class="ref-file-info">
+                    <div class="ref-file-name">{{ file.fileName }}</div>
+                    <div class="ref-file-meta">
+                      <a-tag :color="getFileTypeColor(file.fileType || '')" size="small">
+                        {{ getFileTypeLabel(file.fileType || '') }}
+                      </a-tag>
+                      <span class="ref-file-size">{{ formatFileSize(file.fileSize || 0) }}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </Transition>
+          </div>
+
+          <a-divider v-if="taskFiles.length > 0" />
 
           <!-- 执行日志面板 -->
           <div v-if="executionStats && executionStats.logs && executionStats.logs.length > 0" class="execution-logs-section">
@@ -188,9 +222,12 @@ import {
   CloseCircleOutlined,
   LoadingOutlined,
   RedoOutlined,
-  ThunderboltOutlined
+  ThunderboltOutlined,
+  PaperClipOutlined,
+  FileImageOutlined,
+  FileExcelOutlined
 } from '@ant-design/icons-vue'
-import { getArticle, getExecutionLogs } from '@/api/articleController'
+import { getArticle, getExecutionLogs, getTaskFiles } from '@/api/articleController'
 import { marked } from 'marked'
 import dayjs from 'dayjs'
 
@@ -202,6 +239,8 @@ const article = ref<API.ArticleVO | null>(null)
 const executionStats = ref<API.AgentExecutionStats | null>(null)
 const logsLoading = ref(false)
 const showExecutionLogs = ref(false)
+const taskFiles = ref<API.ReferenceFile[]>([])
+const showReferenceFiles = ref(true)
 
 // Markdown 转 HTML
 const markdownToHtml = (markdown: string) => {
@@ -220,12 +259,28 @@ const loadArticle = async () => {
   try {
     const res = await getArticle({ taskId })
     article.value = res.data.data || null
-    // 自动加载执行日志
-    await loadExecutionLogs(taskId)
+    // 自动加载执行日志和参考文件
+    await Promise.all([
+      loadExecutionLogs(taskId),
+      loadTaskFiles(taskId),
+    ])
   } catch (error) {
     message.error((error as Error).message || '加载失败')
   } finally {
     loading.value = false
+  }
+}
+
+// 加载任务关联的参考文件
+const loadTaskFiles = async (taskId: string) => {
+  try {
+    const res = await getTaskFiles({ taskId })
+    const data = res.data.data
+    if (data?.files) {
+      taskFiles.value = data.files
+    }
+  } catch (error) {
+    console.error('加载参考文件失败:', error)
   }
 }
 
@@ -326,6 +381,42 @@ const getAgentDisplayName = (agentName: string) => {
     'ai_modify_outline': 'AI修改大纲'
   }
   return nameMap[agentName] || agentName
+}
+
+// 获取文件类型图标
+const getFileTypeIcon = (fileType: string) => {
+  switch (fileType) {
+    case 'IMAGE': return FileImageOutlined
+    case 'TABLE': return FileExcelOutlined
+    default: return FileTextOutlined
+  }
+}
+
+// 获取文件类型标签颜色
+const getFileTypeColor = (fileType: string) => {
+  switch (fileType) {
+    case 'IMAGE': return 'blue'
+    case 'DOCUMENT': return 'green'
+    case 'TABLE': return 'orange'
+    default: return 'default'
+  }
+}
+
+// 获取文件类型中文名
+const getFileTypeLabel = (fileType: string) => {
+  const map: Record<string, string> = {
+    'IMAGE': '图片',
+    'DOCUMENT': '文档',
+    'TABLE': '表格',
+  }
+  return map[fileType] || fileType
+}
+
+// 格式化文件大小
+const formatFileSize = (bytes: number) => {
+  if (bytes < 1024) return bytes + ' B'
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB'
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MB'
 }
 
 // 重试（重新创建文章）
@@ -492,6 +583,11 @@ onMounted(() => {
   .section-icon {
     font-size: 18px;
     color: var(--color-text-secondary);
+  }
+
+  .file-count-tag {
+    font-size: 11px;
+    margin-left: 4px;
   }
 
   .status-tag-small {
@@ -678,6 +774,106 @@ onMounted(() => {
           }
         }
       }
+    }
+  }
+
+  /* 参考文件区域 */
+  .reference-files-section {
+    margin-bottom: 28px;
+    background: var(--color-background-secondary);
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--color-border);
+    overflow: hidden;
+
+    .ref-files-header {
+      padding: 16px 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      cursor: pointer;
+      transition: background var(--transition-fast);
+
+      &:hover {
+        background: rgba(0, 0, 0, 0.02);
+      }
+
+      .section-title {
+        margin: 0;
+        display: flex;
+        align-items: center;
+      }
+
+      .toggle-arrow {
+        font-size: 12px;
+        color: var(--color-text-muted);
+        transition: transform var(--transition-fast);
+
+        &.expanded {
+          transform: rotate(180deg);
+        }
+      }
+    }
+
+    .ref-files-list {
+      padding: 0 20px 16px;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 10px;
+    }
+
+    .ref-file-item {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 14px;
+      background: white;
+      border-radius: var(--radius-md);
+      border: 1px solid var(--color-border-light);
+      transition: all var(--transition-fast);
+
+      &:hover {
+        border-color: var(--color-border);
+        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04);
+      }
+    }
+
+    .ref-file-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: var(--radius-md);
+      background: var(--color-background-tertiary);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 16px;
+      color: var(--color-text-secondary);
+      flex-shrink: 0;
+    }
+
+    .ref-file-info {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .ref-file-name {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--color-text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      margin-bottom: 4px;
+    }
+
+    .ref-file-meta {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .ref-file-size {
+      font-size: 11px;
+      color: var(--color-text-muted);
     }
   }
 

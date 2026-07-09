@@ -45,6 +45,7 @@ func (a *OutlineGeneratorAgent) Execute(ctx context.Context, state *aimodel.Arti
 	prompt := strings.ReplaceAll(common.Agent2OutlinePrompt, "{mainTitle}", state.Title.MainTitle)
 	prompt = strings.ReplaceAll(prompt, "{subTitle}", state.Title.SubTitle)
 	prompt = strings.ReplaceAll(prompt, "{descriptionSection}", descriptionSection)
+	prompt = strings.ReplaceAll(prompt, "{referenceMaterialsSection}", common.BuildTextOnlyReferenceSection(state.ReferenceMaterials))
 	prompt += a.getStylePrompt(state.Style)
 
 	streamHandler := agentContext.GetStreamHandler(ctx)

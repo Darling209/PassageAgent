@@ -74,8 +74,57 @@ declare namespace API {
     status?: string
     phase?: string
     errorMessage?: string
+    referenceMaterials?: ReferenceMaterial[]
+    hasImageReferences?: boolean
     createTime?: string
     completedTime?: string
+  }
+
+  type ReferenceFile = {
+    id?: number
+    fileId?: string
+    taskId?: string
+    userId?: number
+    fileName?: string
+    fileType?: string
+    mimeType?: string
+    fileSize?: number
+    cosUrl?: string
+    parsedText?: string
+    status?: string
+    expireTime?: string
+    createTime?: string
+    updateTime?: string
+  }
+
+  type ReferenceMaterial = {
+    fileId?: string
+    fileName?: string
+    fileType?: string
+    imageUrl?: string
+    parsedText?: string
+  }
+
+  type BaseResponseReferenceFile = {
+    code?: number
+    data?: ReferenceFile
+    message?: string
+  }
+
+  type BaseResponseListReferenceFile = {
+    code?: number
+    data?: ReferenceFile[]
+    message?: string
+  }
+
+  type TaskFilesResponse = {
+    files?: ReferenceFile[]
+  }
+
+  type BaseResponseTaskFilesResponse = {
+    code?: number
+    data?: TaskFilesResponse
+    message?: string
   }
 
   type BaseResponseAgentExecutionStats = {

@@ -25,6 +25,7 @@ type Config struct {
 	COS        COSConfig        `mapstructure:"cos"`
 	Stripe     StripeConfig     `mapstructure:"stripe"`
 	WebSearch  WebSearchConfig  `mapstructure:"web_search"`
+	FileUpload FileUploadConfig `mapstructure:"file_upload"`
 	Log        LogConfig        `mapstructure:"log"`
 }
 
@@ -66,8 +67,9 @@ type AIConfig struct {
 
 // DashScopeConfig 阿里云 DashScope 配置
 type DashScopeConfig struct {
-	APIKey string `mapstructure:"api_key"`
-	Model  string `mapstructure:"model"`
+	APIKey          string `mapstructure:"api_key"`
+	Model           string `mapstructure:"model"`
+	MultimodalModel string `mapstructure:"multimodal_model"` // 多模态模型（qwen3-vl-plus）
 }
 
 // AgentConfig 智能体配置
@@ -143,6 +145,22 @@ type WebSearchConfig struct {
 	Enabled    bool   `mapstructure:"enabled"`
 	APIKey     string `mapstructure:"api_key"`
 	MaxResults int    `mapstructure:"max_results"` // 每次搜索最大结果数，默认 5
+}
+
+// FileUploadConfig 文件上传配置
+type FileUploadConfig struct {
+	MaxFileSize         int64    `mapstructure:"max_file_size"`          // 单文件最大大小 (bytes)，默认 10MB
+	MaxTotalSize        int64    `mapstructure:"max_total_size"`         // 单次请求总计最大大小 (bytes)，默认 50MB
+	MaxFiles            int      `mapstructure:"max_files"`              // 单任务关联文件数上限，默认 10
+	AllowedImageTypes   []string `mapstructure:"allowed_image_types"`    // 允许的图片 MIME 类型
+	AllowedDocumentExts []string `mapstructure:"allowed_document_exts"`  // 允许的文档扩展名
+	AllowedTableExts    []string `mapstructure:"allowed_table_exts"`     // 允许的表格扩展名
+	TempDir             string   `mapstructure:"temp_dir"`               // 临时文件目录（COS降级时使用）
+	ExpireAfterComplete int      `mapstructure:"expire_after_complete"`  // 任务完成后过期小时数，默认 1
+	ExpireAfterFailed   int      `mapstructure:"expire_after_failed"`    // 任务失败后过期小时数，默认 24
+	ExpireAfterPending  int      `mapstructure:"expire_after_pending"`   // PENDING超时分钟数，默认 30
+	ExpiredDBRetainDays int      `mapstructure:"expired_db_retain_days"` // EXPIRED 状态 DB 记录保留天数，默认 7
+	CleanupIntervalMin  int      `mapstructure:"cleanup_interval_min"`   // 清理任务间隔分钟数，默认 10
 }
 
 // GenerationConfig 生成配置（章节并行 + 配图控制）
@@ -233,6 +251,48 @@ func applyEnvOverrides(cfg *Config) {
 	// 如果生图 API Key 未单独配置，复用 AI 配置中的 DashScope API Key
 	if cfg.DashScopeImage.APIKey == "" {
 		cfg.DashScopeImage.APIKey = cfg.AI.DashScope.APIKey
+	}
+
+	// 多模态模型默认值
+	if cfg.AI.DashScope.MultimodalModel == "" {
+		cfg.AI.DashScope.MultimodalModel = "qwen3-vl-plus"
+	}
+	// 文件上传配置默认值
+	if cfg.FileUpload.MaxFileSize == 0 {
+		cfg.FileUpload.MaxFileSize = 10 * 1024 * 1024 // 10MB
+	}
+	if cfg.FileUpload.MaxTotalSize == 0 {
+		cfg.FileUpload.MaxTotalSize = 50 * 1024 * 1024 // 50MB
+	}
+	if cfg.FileUpload.MaxFiles == 0 {
+		cfg.FileUpload.MaxFiles = 10
+	}
+	if len(cfg.FileUpload.AllowedImageTypes) == 0 {
+		cfg.FileUpload.AllowedImageTypes = []string{"image/png", "image/jpeg", "image/webp", "image/gif"}
+	}
+	if len(cfg.FileUpload.AllowedDocumentExts) == 0 {
+		cfg.FileUpload.AllowedDocumentExts = []string{".docx", ".md", ".txt"}
+	}
+	if len(cfg.FileUpload.AllowedTableExts) == 0 {
+		cfg.FileUpload.AllowedTableExts = []string{".csv", ".xlsx"}
+	}
+	if cfg.FileUpload.TempDir == "" {
+		cfg.FileUpload.TempDir = "./uploads/ref"
+	}
+	if cfg.FileUpload.ExpireAfterComplete == 0 {
+		cfg.FileUpload.ExpireAfterComplete = 1
+	}
+	if cfg.FileUpload.ExpireAfterFailed == 0 {
+		cfg.FileUpload.ExpireAfterFailed = 24
+	}
+	if cfg.FileUpload.ExpireAfterPending == 0 {
+		cfg.FileUpload.ExpireAfterPending = 30
+	}
+	if cfg.FileUpload.ExpiredDBRetainDays == 0 {
+		cfg.FileUpload.ExpiredDBRetainDays = 7
+	}
+	if cfg.FileUpload.CleanupIntervalMin == 0 {
+		cfg.FileUpload.CleanupIntervalMin = 10
 	}
 
 	// Stripe 配置

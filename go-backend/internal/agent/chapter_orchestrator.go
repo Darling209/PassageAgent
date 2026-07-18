@@ -19,6 +19,7 @@ import (
 	"github.com/yupi/ai-passage-creator/internal/agent/tools"
 	"github.com/yupi/ai-passage-creator/internal/common"
 	"github.com/yupi/ai-passage-creator/internal/config"
+	"github.com/yupi/ai-passage-creator/internal/memory"
 	aimodel "github.com/yupi/ai-passage-creator/internal/model"
 	"github.com/yupi/ai-passage-creator/internal/service"
 )
@@ -35,6 +36,7 @@ type ChapterOrchestrator struct {
 	imageStrategy   *service.ImageServiceStrategy
 	searchService   *service.WebSearchService
 	checkpointSvc   *service.CheckpointService // 检查点服务
+	memoryService   *service.MemoryService     // [NEW] 记忆服务
 
 	// Worker Pool 配置
 	maxConcurrency int // 最大并发章节数，默认 2
@@ -49,6 +51,7 @@ func NewChapterOrchestrator(
 	imageStrategy *service.ImageServiceStrategy,
 	searchService *service.WebSearchService,
 	checkpointSvc *service.CheckpointService,
+	memoryService *service.MemoryService, // [NEW]
 ) *ChapterOrchestrator {
 	maxConcurrency := 2
 	if cfg.Generation.MaxChapterConcurrency > 0 {
@@ -63,6 +66,7 @@ func NewChapterOrchestrator(
 		imageStrategy:   imageStrategy,
 		searchService:   searchService,
 		checkpointSvc:   checkpointSvc,
+		memoryService:   memoryService,
 		maxConcurrency:  maxConcurrency,
 	}
 }
@@ -130,6 +134,90 @@ func (o *ChapterOrchestrator) Execute(ctx context.Context, state *aimodel.Articl
 
 	log.Printf("ChapterOrchestrator: 所有 %d 个章节并行处理完成", numSections)
 	return nil
+}
+
+// RegenerateSingleChapter 重新生成单个章节（含连贯性检查）
+// supplementInfo: 用户补充信息，注入到生成 prompt 中
+func (o *ChapterOrchestrator) RegenerateSingleChapter(
+	ctx context.Context,
+	state *aimodel.ArticleState,
+	sectionIndex int,
+	supplementInfo string,
+) (*aimodel.ChapterResult, error) {
+
+	// 找到目标章节
+	var targetSection *aimodel.OutlineSection
+	sections := state.Outline.Sections
+	for i := range sections {
+		if sections[i].Section == sectionIndex {
+			targetSection = &sections[i]
+			break
+		}
+	}
+	if targetSection == nil {
+		return nil, fmt.Errorf("章节 %d 不存在", sectionIndex)
+	}
+
+	taskID := state.TaskID
+
+	// 通知前端：开始重生成
+	if o.sseManager != nil {
+		o.sseManager.Send(taskID, map[string]interface{}{
+			"type":         common.SSEMsgChapterStart,
+			"section":      sectionIndex,
+			"sectionTitle": targetSection.Title,
+		})
+	}
+
+	// 构建前后章节上下文
+	prevContext := o.buildRegenerationContext(state, sectionIndex)
+
+	// 生成章节内容（注入补充信息）
+	content, err := o.generateSectionContentWithSupplement(
+		ctx, state, *targetSection, prevContext, supplementInfo,
+	)
+	if err != nil {
+		log.Printf("RegenerateSingleChapter: 章节 %d 生成失败: %v", sectionIndex, err)
+		return &aimodel.ChapterResult{
+			Section: sectionIndex,
+			Title:   targetSection.Title,
+			Status:  aimodel.ChapterStatusFailed,
+			Content: fmt.Sprintf("## %s\n\n> 该章节重生成失败，请重试。\n\n", targetSection.Title),
+		}, err
+	}
+
+	result := &aimodel.ChapterResult{
+		Section: sectionIndex,
+		Title:   targetSection.Title,
+		Content: content,
+		Status:  aimodel.ChapterStatusContentDone,
+	}
+
+	// 连贯性检查
+	if o.sseManager != nil {
+		o.sseManager.Send(taskID, map[string]interface{}{
+			"type":    common.SSEMsgCoherenceCheck,
+			"section": sectionIndex,
+		})
+	}
+
+	needAdjust, adjustedContent := o.checkCoherence(ctx, state, sectionIndex, content)
+	if needAdjust {
+		result.Content = adjustedContent
+		log.Printf("RegenerateSingleChapter: 章节 %d 过渡句已微调", sectionIndex)
+	}
+
+	// 通知前端：重生成完成
+	if o.sseManager != nil {
+		o.sseManager.Send(taskID, map[string]interface{}{
+			"type":         common.SSEMsgChapterRegenerated,
+			"section":      sectionIndex,
+			"sectionTitle": targetSection.Title,
+			"content":      result.Content,
+		})
+	}
+
+	return result, nil
 }
 
 // processChapter 处理单个章节的完整流水线
@@ -429,6 +517,14 @@ func (o *ChapterOrchestrator) generateSectionContent(
 	userMessage := o.buildSectionUserMessage(state, section, prevContext)
 
 	// 创建 ChatModelAgent
+	// [NEW] 构建中间件列表
+	var middlewares []adk.TypedChatModelAgentMiddleware[*schema.Message]
+	if o.memoryService != nil {
+		phaseCfg := memory.PhasePresets["PHASE3_CONTENT"]
+		memMiddleware := memory.NewMemoryMiddleware(o.memoryService, o.chatModel, phaseCfg)
+		middlewares = append(middlewares, memMiddleware)
+	}
+
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Model:       o.chatModel,
 		Instruction: instruction,
@@ -437,7 +533,8 @@ func (o *ChapterOrchestrator) generateSectionContent(
 				Tools: []tool.BaseTool{webSearchTool, factCheckTool, seoTool},
 			},
 		},
-		MaxIterations: 3, // 单章节减少 ReAct 轮次
+		MaxIterations: 3,
+		Handlers:     middlewares, // [NEW]
 	})
 	if err != nil {
 		return "", fmt.Errorf("创建章节 ChatModelAgent 失败: %w", err)
@@ -448,7 +545,14 @@ func (o *ChapterOrchestrator) generateSectionContent(
 		Agent:           agent,
 		EnableStreaming: true,
 	})
-	iter := runner.Query(ctx, userMessage)
+	// [NEW] 传入 Session Values 供 MemoryMiddleware 使用
+	iter := runner.Query(ctx, userMessage,
+		adk.WithSessionValues(map[string]any{
+			"user_id": state.UserID,
+			"task_id": state.TaskID,
+			"phase":   "PHASE3_CONTENT",
+		}),
+	)
 
 	// 消费流式事件
 	var fullContent strings.Builder
@@ -515,6 +619,132 @@ func (o *ChapterOrchestrator) generateSectionContent(
 					}
 				}
 				// 采集 Token 用量（非流式消息）
+				if msgVariant.Message.ResponseMeta != nil && msgVariant.Message.ResponseMeta.Usage != nil {
+					state.AddTokenUsage(msgVariant.Message.ResponseMeta.Usage.PromptTokens,
+						msgVariant.Message.ResponseMeta.Usage.CompletionTokens,
+						msgVariant.Message.ResponseMeta.Usage.TotalTokens)
+				}
+			}
+		}
+	}
+
+	return fullContent.String(), nil
+}
+
+// generateSectionContentWithSupplement 带补充信息生成章节内容
+func (o *ChapterOrchestrator) generateSectionContentWithSupplement(
+	ctx context.Context,
+	state *aimodel.ArticleState,
+	section aimodel.OutlineSection,
+	prevContext string,
+	supplementInfo string,
+) (string, error) {
+
+	// 创建章节专用工具
+	webSearchTool := tools.NewWebSearchTool(o.searchService, o.sseManager)
+	webSearchTool.SetTaskID(state.TaskID)
+	webSearchTool.SetSectionIndex(section.Section)
+
+	factCheckTool := tools.NewFactCheckTool(o.chatModel)
+	factCheckTool.SetTaskID(state.TaskID)
+	factCheckTool.SetSectionIndex(section.Section)
+
+	seoTool := tools.NewSEOTool(o.chatModel)
+	seoTool.SetTaskID(state.TaskID)
+	seoTool.SetSectionIndex(section.Section)
+
+	// 构建增强指令（含补充信息）
+	instruction := o.buildSectionInstructionWithSupplement(state, section, prevContext, supplementInfo)
+	userMessage := o.buildSectionUserMessage(state, section, prevContext)
+
+	// 创建 Agent（复用现有中间件逻辑）
+	var middlewares []adk.TypedChatModelAgentMiddleware[*schema.Message]
+	if o.memoryService != nil {
+		phaseCfg := memory.PhasePresets["PHASE3_CONTENT"]
+		memMiddleware := memory.NewMemoryMiddleware(o.memoryService, o.chatModel, phaseCfg)
+		middlewares = append(middlewares, memMiddleware)
+	}
+
+	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
+		Model:        o.chatModel,
+		Instruction:  instruction,
+		ToolsConfig: adk.ToolsConfig{
+			ToolsNodeConfig: compose.ToolsNodeConfig{
+				Tools: []tool.BaseTool{webSearchTool, factCheckTool, seoTool},
+			},
+		},
+		MaxIterations: 3,
+		Handlers:      middlewares,
+	})
+	if err != nil {
+		return "", fmt.Errorf("创建重生成 Agent 失败: %w", err)
+	}
+
+	runner := adk.NewRunner(ctx, adk.RunnerConfig{
+		Agent:           agent,
+		EnableStreaming: true,
+	})
+	iter := runner.Query(ctx, userMessage,
+		adk.WithSessionValues(map[string]any{
+			"user_id": state.UserID,
+			"task_id": state.TaskID,
+			"phase":   "PHASE3_CONTENT",
+		}),
+	)
+
+	// 消费流式事件（与 generateSectionContent 相同的 event loop）
+	var fullContent strings.Builder
+	for {
+		event, ok := iter.Next()
+		if !ok {
+			break
+		}
+		if event.Err != nil {
+			log.Printf("Regen 章节 %d: Agent 事件错误: %v", section.Section, event.Err)
+			continue
+		}
+		if event.Output != nil && event.Output.MessageOutput != nil {
+			msgVariant := event.Output.MessageOutput
+			if msgVariant.Role == schema.Tool {
+				o.handleToolEvent(state.TaskID, section.Section, msgVariant)
+				state.AddToolCall(fmt.Sprintf("ch%d_regen_writer", section.Section), msgVariant.ToolName)
+				continue
+			}
+			if msgVariant.IsStreaming && msgVariant.MessageStream != nil {
+				var lastChunk *schema.Message
+				for {
+					chunk, err := msgVariant.MessageStream.Recv()
+					if err != nil {
+						break
+					}
+					text := chunk.Content
+					fullContent.WriteString(text)
+					lastChunk = chunk
+					if o.sseManager != nil {
+						o.sseManager.Send(state.TaskID, map[string]interface{}{
+							"type":    common.SSEMsgChapterStreaming,
+							"section": section.Section,
+							"content": text,
+						})
+					}
+				}
+				if lastChunk != nil && lastChunk.ResponseMeta != nil && lastChunk.ResponseMeta.Usage != nil {
+					state.AddTokenUsage(lastChunk.ResponseMeta.Usage.PromptTokens,
+						lastChunk.ResponseMeta.Usage.CompletionTokens,
+						lastChunk.ResponseMeta.Usage.TotalTokens)
+				}
+			} else if msgVariant.Message != nil {
+				text := msgVariant.Message.Content
+				if text != "" {
+					fullContent.WriteString(text)
+					if o.sseManager != nil {
+						o.sseManager.Send(state.TaskID, map[string]interface{}{
+							"type":    common.SSEMsgChapterStreaming,
+							"section": section.Section,
+							"content": text,
+						})
+					}
+				}
 				if msgVariant.Message.ResponseMeta != nil && msgVariant.Message.ResponseMeta.Usage != nil {
 					state.AddTokenUsage(msgVariant.Message.ResponseMeta.Usage.PromptTokens,
 						msgVariant.Message.ResponseMeta.Usage.CompletionTokens,
@@ -596,6 +826,65 @@ func (o *ChapterOrchestrator) buildSectionInstruction(
 		pointsText,
 		state.Title.MainTitle, state.Title.SubTitle, state.Style,
 		prevSectionHint,
+	)
+}
+
+// buildSectionInstructionWithSupplement 构建含补充信息的单章节系统指令
+func (o *ChapterOrchestrator) buildSectionInstructionWithSupplement(
+	state *aimodel.ArticleState,
+	section aimodel.OutlineSection,
+	prevContext string,
+	supplementInfo string,
+) string {
+
+	pointsText := ""
+	for _, p := range section.Points {
+		pointsText += fmt.Sprintf("- %s\n", p)
+	}
+
+	prevSectionHint := ""
+	if prevContext != "" {
+		prevSectionHint = fmt.Sprintf(`
+## 前文章节摘要（用于保持连贯性）
+%s
+
+请在写作时注意与前文的逻辑衔接，自然地过渡到本章节内容。`, prevContext)
+	}
+
+	supplementHint := ""
+	if supplementInfo != "" {
+		supplementHint = fmt.Sprintf(`
+## 用户补充信息（重要！必须融入本章节）
+%s
+
+请在写作时务必融入以上补充信息到本章节内容中。`, supplementInfo)
+	}
+
+	return fmt.Sprintf(`你是一位资深的自媒体文章创作者，擅长撰写%s风格的高质量文章。
+
+你的任务：**重新撰写**文章的第 %d 个章节「%s」。
+
+## 本章要点
+%s
+## 文章整体信息
+- 主标题：%s
+- 副标题：%s
+- 文章风格：%s
+%s
+%s
+## 写作要求
+- 只写本章节内容（约 300-800 字），不要写文章标题或其他章节
+- 语言自然流畅，避免AI生成感
+- 合理使用 Markdown 段落格式（用 ## 开头写章节标题）
+- 适当引用数据和案例增强说服力
+- 确保所有引用的数据、事实、年份等信息准确无误
+- **必须融入用户补充信息**到合适的位置
+
+你有 3 个工具可用：web_search（联网搜索）、fact_check（事实核查）、seo_optimize（SEO优化）。
+如需数据支撑或事实确认，请主动调用工具。`,
+		state.Style, section.Section, section.Title,
+		pointsText, state.Title.MainTitle, state.Title.SubTitle, state.Style,
+		prevSectionHint, supplementHint,
 	)
 }
 
@@ -772,6 +1061,178 @@ func (o *ChapterOrchestrator) buildChapterContexts(state *aimodel.ArticleState) 
 			prev.Title, strings.Join(prev.Points, "；"))
 		state.ChapterContexts[section.Section] = context
 	}
+}
+
+// buildRegenerationContext 构建重生成时使用的前后章节上下文
+// 提供更丰富的上下文信息（包括实际内容摘要）
+func (o *ChapterOrchestrator) buildRegenerationContext(
+	state *aimodel.ArticleState,
+	sectionIndex int,
+) string {
+	sections := state.Outline.Sections
+
+	var contextParts []string
+
+	// 前一章节信息
+	if sectionIndex > 1 {
+		prevSection := sections[sectionIndex-2] // sections 从 0 开始
+		prevContent := ""
+		if result, ok := state.ChapterResults[prevSection.Section]; ok {
+			// 取前章节末尾 200 字
+			runes := []rune(result.Content)
+			if len(runes) > 200 {
+				prevContent = string(runes[len(runes)-200:])
+			} else {
+				prevContent = result.Content
+			}
+		}
+		contextParts = append(contextParts, fmt.Sprintf(
+			"前一章节「%s」末尾内容：%s", prevSection.Title, prevContent,
+		))
+	}
+
+	// 後一章节信息（来自大纲，因为尚未重新生成）
+	if sectionIndex < len(sections) {
+		nextSection := sections[sectionIndex] // sectionIndex 是1-based
+		contextParts = append(contextParts, fmt.Sprintf(
+			"后一章节「%s」要点：%s", nextSection.Title, strings.Join(nextSection.Points, "；"),
+		))
+	}
+
+	return strings.Join(contextParts, "\n")
+}
+
+// checkCoherence 检查新生成的章节与前后章节的连贯性
+// 返回: needAdjust (是否需要微调), adjustedContent (微调后的内容)
+func (o *ChapterOrchestrator) checkCoherence(
+	ctx context.Context,
+	state *aimodel.ArticleState,
+	sectionIndex int,
+	newContent string,
+) (bool, string) {
+
+	sections := state.Outline.Sections
+
+	// 边界情况：只有一个章节，跳过检查
+	if len(sections) <= 1 {
+		return false, newContent
+	}
+
+	// 获取前后章节内容
+	var prevContent, nextContent string
+
+	if sectionIndex > 1 {
+		if result, ok := state.ChapterResults[sectionIndex-1]; ok {
+			runes := []rune(result.Content)
+			if len(runes) > 200 {
+				prevContent = string(runes[len(runes)-200:])
+			} else {
+				prevContent = result.Content
+			}
+		}
+	}
+
+	if sectionIndex < len(sections) {
+		if result, ok := state.ChapterResults[sectionIndex+1]; ok {
+			runes := []rune(result.Content)
+			if len(runes) > 200 {
+				nextContent = string(runes[:200])
+			} else {
+				nextContent = result.Content
+			}
+		}
+	}
+
+	// 构建检查 prompt
+	var checkPrompt string
+	if prevContent != "" && nextContent != "" {
+		checkPrompt = fmt.Sprintf(`检查以下内容过渡是否自然连贯：
+
+前一章节末尾：
+---
+%s
+---
+
+新生成章节：
+---
+%s
+---
+
+后一章节开头：
+---
+%s
+---
+
+请判断：新章节与前后章节的过渡是否自然连贯？
+- 如果连贯，回复 "COHERENT"
+- 如果需要微调过渡句（仅微调新章节的开头和结尾过渡句，不动主体），回复 "NEEDS_ADJUST" 并给出微调后的完整新章节内容`, prevContent, newContent[:min(500, len([]rune(newContent)))], nextContent)
+	} else if prevContent != "" {
+		// 末章节：只检查与前章节的过渡
+		checkPrompt = fmt.Sprintf(`检查以下内容过渡是否自然连贯：
+
+前一章节末尾：
+---
+%s
+---
+
+新生成章节（末章节）：
+---
+%s
+---
+
+请判断过渡是否自然连贯？
+- 如果连贯，回复 "COHERENT"
+- 如果需要微调开头过渡句，回复 "NEEDS_ADJUST" 并给出微调后的完整新章节内容`, prevContent, newContent[:min(500, len([]rune(newContent)))])
+	} else {
+		// 首章节：只检查与后章节的衔接
+		checkPrompt = fmt.Sprintf(`检查新生成的第一个章节是否能为后续章节做好铺垫：
+
+新生成章节：
+---
+%s
+---
+
+后一章节开头：
+---
+%s
+---
+
+请判断衔接是否自然？
+- 如果自然，回复 "COHERENT"
+- 如果需要微调结尾的铺垫过渡句，回复 "NEEDS_ADJUST" 并给出微调后的章节内容`, newContent[:min(500, len([]rune(newContent)))], nextContent)
+	}
+
+	// 调用 LLM 检查
+	msg, err := o.chatModel.Generate(ctx, []*schema.Message{
+		schema.SystemMessage("你是一个文章编辑专家。请严格检查章节过渡是否自然。仅回复 COHERENT 或 NEEDS_ADJUST + 微调后内容。"),
+		schema.UserMessage(checkPrompt),
+	})
+	if err != nil {
+		log.Printf("连贯性检查 LLM 调用失败: %v", err)
+		return false, newContent
+	}
+
+	response := msg.Content
+	if strings.HasPrefix(response, "COHERENT") {
+		return false, newContent
+	}
+
+	if strings.HasPrefix(response, "NEEDS_ADJUST") {
+		// 提取微调后的内容（去掉 NEEDS_ADJUST 前缀）
+		adjustedContent := strings.TrimPrefix(response, "NEEDS_ADJUST")
+		adjustedContent = strings.TrimSpace(adjustedContent)
+		adjustedContent = strings.TrimPrefix(adjustedContent, "\n")
+		adjustedContent = strings.TrimPrefix(adjustedContent, "：")
+		adjustedContent = strings.TrimPrefix(adjustedContent, ":")
+		adjustedContent = strings.TrimSpace(adjustedContent)
+
+		if adjustedContent != "" {
+			log.Printf("章节 %d: 过渡句已微调", sectionIndex)
+			return true, adjustedContent
+		}
+	}
+
+	return false, newContent
 }
 
 // buildAvailableMethodsDescription 构建可用配图方式说明

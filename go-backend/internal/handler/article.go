@@ -454,3 +454,28 @@ func (h *ArticleHandler) RegenerateFull(c *gin.Context) {
 		"message": "全文重生成已触发，请通过 SSE 监听进度",
 	}))
 }
+
+// SaveChapterContent 保存章节重生成内容
+func (h *ArticleHandler) SaveChapterContent(c *gin.Context) {
+	var req model.SaveChapterContentRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusOK, common.Error(common.ErrParams))
+		return
+	}
+
+	session := sessions.Default(c)
+	user, err := h.userSvc.GetLoginUser(session)
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+
+	isAdmin := user.UserRole == common.AdminRole
+
+	if err := h.svc.SaveChapterContent(req.TaskID, req.SectionIndex, req.Content, user.ID, isAdmin); err != nil {
+		handleError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, common.Success(nil))
+}

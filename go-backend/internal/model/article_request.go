@@ -47,3 +47,10 @@ type RegenerateFullRequest struct {
 	TaskID         string `json:"taskId" binding:"required"`
 	SupplementInfo string `json:"supplementInfo" binding:"required"`
 }
+
+// SaveChapterContentRequest 保存章节重生成内容请求
+type SaveChapterContentRequest struct {
+	TaskID       string `json:"taskId" binding:"required"`
+	SectionIndex int    `json:"sectionIndex" binding:"required"`
+	Content      string `json:"content" binding:"required"`
+}

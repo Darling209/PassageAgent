@@ -97,6 +97,7 @@ func main() {
 			article.POST("/delete", userAuth, application.ArticleHandler.Delete)
 			article.POST("/regenerate-chapter", userAuth, application.ArticleHandler.RegenerateChapter)
 			article.POST("/regenerate-full", userAuth, application.ArticleHandler.RegenerateFull)
+			article.POST("/save-chapter", userAuth, application.ArticleHandler.SaveChapterContent)
 		}
 
 		// 文件路由（需要登录）

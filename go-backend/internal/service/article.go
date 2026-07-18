@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"mime/multipart"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -624,15 +625,24 @@ func (s *ArticleService) saveArticle(taskID string, state *model.ArticleState, s
 	article.Content = &state.Content
 	article.FullContent = &state.FullContent
 
-	// 保存章节独立内容
+	// 保存章节独立内容（替换占位符为实际图片）
 	if state.ChapterResults != nil && len(state.ChapterResults) > 0 {
 		cc := make(map[int]string, len(state.ChapterResults))
 		for idx, result := range state.ChapterResults {
-			if result.ContentWithPlaceholders != "" {
-				cc[idx] = result.ContentWithPlaceholders
-			} else {
-				cc[idx] = result.Content
+			chapterContent := result.ContentWithPlaceholders
+			if chapterContent == "" {
+				chapterContent = result.Content
 			}
+			// 替换图片占位符为实际 Markdown 图片
+			for _, img := range result.Images {
+				if img.PlaceholderID != "" {
+					imageMarkdown := fmt.Sprintf("![%s](%s)", img.Description, img.URL)
+					chapterContent = strings.ReplaceAll(chapterContent, img.PlaceholderID, imageMarkdown)
+				}
+			}
+			// 清理工具调用 JSON
+			chapterContent = sanitizeChapterContent(chapterContent)
+			cc[idx] = chapterContent
 		}
 		ccJSON, _ := json.Marshal(cc)
 		ccStr := string(ccJSON)
@@ -1032,51 +1042,91 @@ func (s *ArticleService) RegenerateChapter(taskID string, sectionIndex int, supp
 			return
 		}
 
-		// 更新 ChapterContents map
-		var chapterContentsMap map[int]string
-		if article.ChapterContents != nil {
-			json.Unmarshal([]byte(*article.ChapterContents), &chapterContentsMap)
-		}
-		if chapterContentsMap == nil {
-			chapterContentsMap = make(map[int]string)
-		}
+		// 发送预览内容（不持久化，等待用户保存确认）
+		newContent := result.Content
 		if result.ContentWithPlaceholders != "" {
-			chapterContentsMap[sectionIndex] = result.ContentWithPlaceholders
-		} else {
-			chapterContentsMap[sectionIndex] = result.Content
+			newContent = result.ContentWithPlaceholders
 		}
-		ccJSON, _ := json.Marshal(chapterContentsMap)
-		ccStr := string(ccJSON)
-
-		// 重新合并 FullContent
-		fullContent := s.mergeChapterContents(outline, chapterContentsMap)
-
-		// 持久化
-		article.ChapterContents = &ccStr
-		article.FullContent = &fullContent
-		if article.Content == nil || *article.Content == "" {
-			article.Content = &fullContent
-		}
-		if err := s.store.Update(article); err != nil {
-			log.Printf("RegenerateChapter: 持久化失败: %v", err)
-		}
-
-		// 记忆归档
-		s.recordConversationTurn(taskID, userID, "assistant",
-			fmt.Sprintf("[章节 %d 已重生成] 长度=%d", sectionIndex, len([]rune(result.Content))))
-		if s.memorySvc != nil {
-			s.memorySvc.ArchiveEpisode(ctx, model.EpisodeArchiveRequest{
-				UserID:      userID,
-				TaskID:      taskID,
-				EpisodeType: model.EpisodeTypeChapterRegen,
-				Summary:     fmt.Sprintf("章节%d(%s)重生成: %s", sectionIndex, state.Outline.Sections[sectionIndex-1].Title, truncateString(supplementInfo, 200)),
-				Importance:  0.7,
-			})
-		}
-
-		log.Printf("RegenerateChapter: 完成, taskId=%s, section=%d", taskID, sectionIndex)
+		newContent = sanitizeChapterContent(newContent)
+		s.sseManager.Send(taskID, map[string]interface{}{
+			"type":      common.SSEMsgChapterRegenerated,
+			"section":   sectionIndex,
+			"content":   newContent,
+			"isPreview": true,
+		})
+		log.Printf("RegenerateChapter: 预览已发送, taskId=%s, section=%d", taskID, sectionIndex)
 	}()
 
+	return nil
+}
+
+// SaveChapterContent 保存用户确认的章节重生成内容
+func (s *ArticleService) SaveChapterContent(taskID string, sectionIndex int, content string, userID int64, isAdmin bool) error {
+	article, err := s.store.GetByTaskID(taskID)
+	if err != nil {
+		return common.ErrNotFound.WithMessage("文章不存在")
+	}
+	if !isAdmin && article.UserID != userID {
+		return common.ErrNoAuth
+	}
+	if article.Status != model.StatusCompleted {
+		return common.ErrParams.WithMessage("仅已完成文章支持保存章节")
+	}
+	if article.Outline == nil {
+		return common.ErrParams.WithMessage("大纲数据缺失")
+	}
+
+	var outline []model.OutlineSection
+	if err := json.Unmarshal([]byte(*article.Outline), &outline); err != nil {
+		return common.ErrParams.WithMessage("大纲数据解析失败")
+	}
+
+	// 更新章节内容
+	var chapterContentsMap map[int]string
+	if article.ChapterContents != nil {
+		json.Unmarshal([]byte(*article.ChapterContents), &chapterContentsMap)
+	}
+	if chapterContentsMap == nil {
+		chapterContentsMap = make(map[int]string)
+	}
+	chapterContentsMap[sectionIndex] = sanitizeChapterContent(content)
+	ccJSON, _ := json.Marshal(chapterContentsMap)
+	ccStr := string(ccJSON)
+
+	// 重新合并 FullContent
+	fullContent := s.mergeChapterContents(outline, chapterContentsMap)
+
+	// 持久化
+	article.ChapterContents = &ccStr
+	article.FullContent = &fullContent
+	if article.Content == nil || *article.Content == "" {
+		article.Content = &fullContent
+	}
+	if err := s.store.Update(article); err != nil {
+		return common.ErrOperation.WithMessage("保存章节失败: " + err.Error())
+	}
+
+	// 记忆归档
+	s.recordConversationTurn(taskID, userID, "assistant",
+		fmt.Sprintf("[章节 %d 已保存] 长度=%d", sectionIndex, len([]rune(content))))
+	if s.memorySvc != nil {
+		sectionTitle := fmt.Sprintf("章节%d", sectionIndex)
+		for _, sec := range outline {
+			if sec.Section == sectionIndex {
+				sectionTitle = sec.Title
+				break
+			}
+		}
+		_ = s.memorySvc.ArchiveEpisode(context.Background(), model.EpisodeArchiveRequest{
+			UserID:      userID,
+			TaskID:      taskID,
+			EpisodeType: model.EpisodeTypeChapterRegen,
+			Summary:     fmt.Sprintf("章节%d(%s)重生成已保存", sectionIndex, sectionTitle),
+			Importance:  0.7,
+		})
+	}
+
+	log.Printf("SaveChapterContent: 完成, taskId=%s, section=%d", taskID, sectionIndex)
 	return nil
 }
 
@@ -1215,4 +1265,12 @@ func (s *ArticleService) recordConversationTurn(taskID string, userID int64, rol
 		Role:      role,
 		Content:   content,
 	})
+}
+
+// toolCallJSONPattern 匹配 LLM 输出中夹杂的原始工具调用 JSON
+var toolCallJSONPattern = regexp.MustCompile(`\s*\{[^{}]*"type"\s*:\s*"function"[^{}]*"name"\s*:\s*"(web_search|fact_check|seo_optimize)"[^{}]*\}`)
+
+// sanitizeChapterContent 清理章节内容中的工具调用 JSON 等杂质
+func sanitizeChapterContent(content string) string {
+	return toolCallJSONPattern.ReplaceAllString(content, "")
 }

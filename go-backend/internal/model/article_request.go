@@ -34,3 +34,16 @@ type AiModifyOutlineRequest struct {
 	TaskID           string `json:"taskId" binding:"required"`
 	ModifySuggestion string `json:"modifySuggestion" binding:"required"`
 }
+
+// RegenerateChapterRequest 章节重生成请求
+type RegenerateChapterRequest struct {
+	TaskID         string `json:"taskId" binding:"required"`
+	SectionIndex   int    `json:"sectionIndex" binding:"required"`
+	SupplementInfo string `json:"supplementInfo" binding:"required"`
+}
+
+// RegenerateFullRequest 全文重生成请求
+type RegenerateFullRequest struct {
+	TaskID         string `json:"taskId" binding:"required"`
+	SupplementInfo string `json:"supplementInfo" binding:"required"`
+}

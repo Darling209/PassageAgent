@@ -25,6 +25,17 @@ declare namespace API {
     isDelete?: number
   }
 
+  type RegenerateChapterRequest = {
+    taskId: string
+    sectionIndex: number
+    supplementInfo: string
+  }
+
+  type RegenerateFullRequest = {
+    taskId: string
+    supplementInfo: string
+  }
+
   type ArticleAiModifyOutlineRequest = {
     taskId?: string
     modifySuggestion?: string
@@ -74,6 +85,7 @@ declare namespace API {
     status?: string
     phase?: string
     errorMessage?: string
+    chapterContents?: Record<number, string>
     referenceMaterials?: ReferenceMaterial[]
     hasImageReferences?: boolean
     createTime?: string

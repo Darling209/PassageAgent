@@ -155,3 +155,33 @@ export async function getProgress(
     ...(options || {}),
   })
 }
+
+/** 重生成单个章节 POST /article/regenerate-chapter */
+export async function regenerateChapter(
+  body: API.RegenerateChapterRequest,
+  options?: { [key: string]: any }
+) {
+  return request<API.BaseResponseObject>('/article/regenerate-chapter', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    data: body,
+    ...(options || {}),
+  })
+}
+
+/** 重生成全文 POST /article/regenerate-full */
+export async function regenerateFull(
+  body: API.RegenerateFullRequest,
+  options?: { [key: string]: any }
+) {
+  return request<API.BaseResponseObject>('/article/regenerate-full', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    data: body,
+    ...(options || {}),
+  })
+}

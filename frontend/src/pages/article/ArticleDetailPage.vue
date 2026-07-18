@@ -167,26 +167,93 @@
 
           <a-divider v-if="article.outline && article.outline.length > 0" />
 
-          <!-- 完整图文（优先展示） -->
-          <div v-if="article.fullContent" class="content-section">
-            <h2 class="section-title">
-              <FileTextOutlined class="section-icon" />
-              完整图文
-            </h2>
-            <div v-html="markdownToHtml(article.fullContent)" class="markdown-content"></div>
+          <!-- 全文重生成 -->
+          <div v-if="article?.status === 'COMPLETED'" class="full-regen-section">
+            <div v-if="!showFullRegenInput" class="full-regen-toggle">
+              <a-button type="dashed" @click="showFullRegenInput = true" :loading="regeneratingFull">
+                <template #icon><EditOutlined /></template>
+                补充信息，重新生成全文
+              </a-button>
+            </div>
+            <div v-else class="full-regen-form">
+              <a-textarea
+                v-model:value="fullRegenSupplement"
+                placeholder="请补充你希望融入全文的信息..."
+                :rows="3"
+                :disabled="regeneratingFull"
+              />
+              <div class="regen-actions">
+                <a-button type="primary" @click="handleRegenerateFull" :loading="regeneratingFull">
+                  <template #icon><ReloadOutlined /></template>
+                  确认重新生成全文
+                </a-button>
+                <a-button @click="cancelFullRegen" :disabled="regeneratingFull">取消</a-button>
+              </div>
+            </div>
           </div>
 
-          <!-- 普通正文（无 fullContent 时展示） -->
-          <div v-else-if="article.content" class="content-section">
+          <!-- 文章正文（按章节分段） -->
+          <div v-if="article?.status === 'COMPLETED' && article.chapterContents" class="content-section">
             <h2 class="section-title">
               <FileTextOutlined class="section-icon" />
               文章正文
             </h2>
-            <div v-html="markdownToHtml(article.content)" class="markdown-content"></div>
+            <div v-for="item in article.outline" :key="item.section" class="chapter-card" :data-chapter="item.section">
+              <div class="chapter-header">
+                <span class="chapter-number">第{{ item.section }}章</span>
+                <h3 class="chapter-title">{{ item.title }}</h3>
+                <a-button
+                  v-if="!regeneratingChapters.has(item.section)"
+                  type="text"
+                  size="small"
+                  @click="toggleChapterRegen(item.section)"
+                  class="chapter-edit-btn"
+                >
+                  <template #icon><EditOutlined /></template>
+                  补充信息重生成
+                </a-button>
+                <a-spin v-else size="small" />
+              </div>
+              <div class="chapter-content markdown-content" v-html="markdownToHtml(article.chapterContents?.[item.section] || '')"></div>
+
+              <!-- 章节补充信息输入区 -->
+              <Transition name="expand">
+                <div v-if="expandingChapterIndex === item.section" class="chapter-regen-form">
+                  <a-textarea
+                    v-model:value="chapterSupplements[item.section]"
+                    :placeholder="`请补充关于「${item.title}」的信息...`"
+                    :rows="2"
+                    :disabled="regeneratingChapters.has(item.section)"
+                  />
+                  <div class="regen-actions">
+                    <a-button
+                      type="primary"
+                      size="small"
+                      @click="handleRegenerateChapter(item.section)"
+                      :loading="regeneratingChapters.has(item.section)"
+                    >
+                      <template #icon><ReloadOutlined /></template>
+                      重新生成本章
+                    </a-button>
+                    <a-button size="small" @click="expandingChapterIndex = null">取消</a-button>
+                  </div>
+                </div>
+              </Transition>
+            </div>
           </div>
 
-          <!-- 配图（仅在没有 fullContent 时单独展示） -->
-          <div v-if="!article.fullContent && article.images && article.images.length > 0" class="images-section">
+          <!-- 无 chapterContents 时的降级展示（向后兼容旧文章） -->
+          <div v-else-if="article?.status === 'COMPLETED' && !article.chapterContents" class="content-section">
+            <h2 class="section-title">
+              <FileTextOutlined class="section-icon" />
+              文章正文
+            </h2>
+            <div v-if="article.fullContent" class="markdown-content" v-html="markdownToHtml(article.fullContent)"></div>
+            <div v-else-if="article.content" class="markdown-content" v-html="markdownToHtml(article.content)"></div>
+          </div>
+
+          <!-- 配图（仅在没有 fullContent 和 chapterContents 时单独展示） -->
+          <div v-if="!article?.fullContent && !article?.chapterContents && article?.images && article.images.length > 0" class="images-section">
             <h2 class="section-title">
               <PictureOutlined class="section-icon" />
               文章配图
@@ -208,7 +275,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import {
@@ -225,11 +292,16 @@ import {
   ThunderboltOutlined,
   PaperClipOutlined,
   FileImageOutlined,
-  FileExcelOutlined
+  FileExcelOutlined,
+  EditOutlined,
+  CheckOutlined,
+  CloseOutlined,
+  ReloadOutlined
 } from '@ant-design/icons-vue'
-import { getArticle, getExecutionLogs, getTaskFiles } from '@/api/articleController'
+import { getArticle, getExecutionLogs, getTaskFiles, regenerateChapter, regenerateFull } from '@/api/articleController'
 import { marked } from 'marked'
 import dayjs from 'dayjs'
+import { connectSSE, closeSSE, type SSEMessage } from '@/utils/sse'
 
 const router = useRouter()
 const route = useRoute()
@@ -241,6 +313,19 @@ const logsLoading = ref(false)
 const showExecutionLogs = ref(false)
 const taskFiles = ref<API.ReferenceFile[]>([])
 const showReferenceFiles = ref(true)
+
+// 重生成相关
+const showFullRegenInput = ref(false)
+const fullRegenSupplement = ref('')
+const regeneratingFull = ref(false)
+
+// 章节级重生成状态
+const expandingChapterIndex = ref<number | null>(null)
+const chapterSupplements = ref<Record<number, string>>({})
+const regeneratingChapters = ref<Set<number>>(new Set())
+
+// SSE
+let regenEventSource: EventSource | null = null
 
 // Markdown 转 HTML
 const markdownToHtml = (markdown: string) => {
@@ -439,8 +524,144 @@ const handleRetry = () => {
   })
 }
 
-onMounted(() => {
-  loadArticle()
+// 全文重生成
+const handleRegenerateFull = async () => {
+  if (!fullRegenSupplement.value.trim()) {
+    message.warning('请先输入补充信息')
+    return
+  }
+  if (!article.value) return
+
+  regeneratingFull.value = true
+  try {
+    await regenerateFull({
+      taskId: article.value.taskId!,
+      supplementInfo: fullRegenSupplement.value
+    })
+    message.success('全文重生成已触发，正在重新生成...')
+
+    // 建立 SSE 连接接收进度
+    connectRegenSSE()
+  } catch (error) {
+    message.error((error as Error).message || '请求失败')
+    regeneratingFull.value = false
+  }
+}
+
+// 章节重生成
+const handleRegenerateChapter = async (sectionIndex: number) => {
+  const supplement = chapterSupplements.value[sectionIndex] || ''
+  if (!supplement.trim()) {
+    message.warning('请先输入补充信息')
+    return
+  }
+  if (!article.value) return
+
+  const newSet = new Set(regeneratingChapters.value)
+  newSet.add(sectionIndex)
+  regeneratingChapters.value = newSet
+
+  try {
+    await regenerateChapter({
+      taskId: article.value.taskId!,
+      sectionIndex,
+      supplementInfo: supplement
+    })
+    message.success(`章节 ${sectionIndex} 重生成已触发`)
+
+    // 建立 SSE 连接
+    connectRegenSSE()
+  } catch (error) {
+    message.error((error as Error).message || '请求失败')
+    const newSet = new Set(regeneratingChapters.value)
+    newSet.delete(sectionIndex)
+    regeneratingChapters.value = newSet
+  }
+}
+
+// SSE 处理重生成进度
+const connectRegenSSE = () => {
+  if (!article.value) return
+  closeSSE(regenEventSource)
+
+  regenEventSource = connectSSE(article.value.taskId!, {
+    onMessage: (msg: SSEMessage) => {
+      switch (msg.type) {
+        case 'CHAPTER_STREAMING':
+          // 实时更新对应章节内容
+          updateChapterContent(msg.section, (prev: string) => prev + msg.content)
+          break
+        case 'CHAPTER_REGENERATED':
+          // 章节重生成完成 → 替换内容
+          replaceChapterContent(msg.section, msg.content)
+          const set = new Set(regeneratingChapters.value)
+          set.delete(msg.section)
+          regeneratingChapters.value = set
+          // 刷新文章数据
+          loadArticle()
+          break
+        case 'FULL_REGENERATED':
+          regeneratingFull.value = false
+          message.success('全文重生成完成')
+          loadArticle()
+          break
+        case 'COHERENCE_CHECK':
+          message.info('正在检查章节连贯性...')
+          break
+        case 'REGENERATION_ERROR':
+          message.error(msg.message || '重生成失败')
+          regeneratingFull.value = false
+          const s = new Set(regeneratingChapters.value)
+          s.delete(msg.section)
+          regeneratingChapters.value = s
+          break
+      }
+    },
+    onError: () => {
+      regeneratingFull.value = false
+      regeneratingChapters.value = new Set()
+    },
+    onComplete: () => {}
+  })
+}
+
+// 辅助方法
+const toggleChapterRegen = (sectionIndex: number) => {
+  if (expandingChapterIndex.value === sectionIndex) {
+    expandingChapterIndex.value = null
+  } else {
+    expandingChapterIndex.value = sectionIndex
+  }
+}
+
+const updateChapterContent = (section: number, updater: (prev: string) => string) => {
+  // 动态更新章节卡片内容（用于流式输出）
+  if (!article.value) return
+  const el = document.querySelector(`[data-chapter="${section}"] .chapter-content`)
+  if (el) {
+    el.textContent = updater(el.textContent || '')
+  }
+}
+
+const replaceChapterContent = (section: number, content: string) => {
+  if (!article.value) return
+  const el = document.querySelector(`[data-chapter="${section}"] .chapter-content`) as HTMLElement
+  if (el) {
+    el.innerHTML = markdownToHtml(content)
+  }
+}
+
+// 取消重生成输入
+const cancelFullRegen = () => {
+  showFullRegenInput.value = false
+  fullRegenSupplement.value = ''
+}
+
+onMounted(() => { loadArticle() })
+
+// 组件卸载前关闭 SSE
+onBeforeUnmount(() => {
+  closeSSE(regenEventSource)
 })
 </script>
 
@@ -1040,6 +1261,86 @@ onMounted(() => {
           }
         }
       }
+    }
+  }
+
+  .full-regen-section {
+    margin-bottom: 24px;
+    padding: 16px 20px;
+    background: var(--color-background-secondary);
+    border-radius: var(--radius-lg);
+    border: 1px dashed var(--color-border);
+
+    .full-regen-toggle {
+      text-align: center;
+    }
+
+    .full-regen-form {
+      .regen-actions {
+        display: flex;
+        gap: 8px;
+        margin-top: 12px;
+      }
+    }
+  }
+
+  .chapter-card {
+    position: relative;
+    margin-bottom: 20px;
+    padding: 20px;
+    background: var(--color-background-secondary);
+    border-radius: var(--radius-md);
+    border: 1px solid var(--color-border-light);
+
+    .chapter-header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 12px;
+
+      .chapter-number {
+        font-size: 12px;
+        background: var(--color-primary);
+        color: white;
+        padding: 2px 10px;
+        border-radius: var(--radius-full);
+        white-space: nowrap;
+      }
+
+      .chapter-title {
+        font-size: 16px;
+        font-weight: 600;
+        margin: 0;
+        flex: 1;
+        color: var(--color-text);
+      }
+
+      .chapter-edit-btn {
+        color: var(--color-text-muted);
+        &:hover { color: var(--color-primary); }
+      }
+    }
+
+    .chapter-content {
+      :deep(p) { text-indent: 2em; }
+    }
+
+    .chapter-regen-form {
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--color-border);
+
+      .regen-actions {
+        display: flex;
+        gap: 8px;
+        margin-top: 8px;
+      }
+    }
+  }
+
+  .regen-actions {
+    .ant-btn {
+      border-radius: var(--radius-md);
     }
   }
 }

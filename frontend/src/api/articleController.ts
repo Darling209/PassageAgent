@@ -161,7 +161,7 @@ export async function regenerateChapter(
   body: API.RegenerateChapterRequest,
   options?: { [key: string]: any }
 ) {
-  return request<API.BaseResponseObject>('/article/regenerate-chapter', {
+  return request<API.BaseResponseVoid>('/article/regenerate-chapter', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -176,7 +176,7 @@ export async function regenerateFull(
   body: API.RegenerateFullRequest,
   options?: { [key: string]: any }
 ) {
-  return request<API.BaseResponseObject>('/article/regenerate-full', {
+  return request<API.BaseResponseVoid>('/article/regenerate-full', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

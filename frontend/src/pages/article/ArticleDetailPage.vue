@@ -588,12 +588,14 @@ const connectRegenSSE = () => {
     onMessage: (msg: SSEMessage) => {
       switch (msg.type) {
         case 'CHAPTER_STREAMING':
-          // 实时更新对应章节内容
+          // 实时更新对应章节内容（更新响应式数据，由 Vue 的 v-html 重渲染）
           updateChapterContent(msg.section, (prev: string) => prev + msg.content)
           break
         case 'CHAPTER_REGENERATED':
-          // 章节重生成完成 → 替换内容
-          replaceChapterContent(msg.section, msg.content)
+          // 章节重生成完成 → Vue 响应式 + loadArticle 处理重渲染
+          if (article.value) {
+            updateChapterContent(msg.section, () => msg.content || '')
+          }
           const set = new Set(regeneratingChapters.value)
           set.delete(msg.section)
           regeneratingChapters.value = set
@@ -605,21 +607,35 @@ const connectRegenSSE = () => {
           message.success('全文重生成完成')
           loadArticle()
           break
+        case 'ALL_COMPLETE':
+          // ALL_COMPLETE 在后端全文重生成完成时发送，等效于 FULL_REGENERATED
+          if (regeneratingFull.value) {
+            regeneratingFull.value = false
+            message.success('全文重生成完成')
+            loadArticle()
+          }
+          break
         case 'COHERENCE_CHECK':
           message.info('正在检查章节连贯性...')
           break
         case 'REGENERATION_ERROR':
           message.error(msg.message || '重生成失败')
-          regeneratingFull.value = false
-          const s = new Set(regeneratingChapters.value)
-          s.delete(msg.section)
-          regeneratingChapters.value = s
+          // 只有全文中再生错误才清除
+          if (msg.section == null) {
+            regeneratingFull.value = false
+          }
+          // 仅清除出错的章节（如果 section 存在）
+          if (msg.section != null) {
+            const s = new Set(regeneratingChapters.value)
+            s.delete(msg.section)
+            regeneratingChapters.value = s
+          }
           break
       }
     },
     onError: () => {
+      // 连接级错误（如网络断开）不清除章节状态，服务端可能仍在处理
       regeneratingFull.value = false
-      regeneratingChapters.value = new Set()
     },
     onComplete: () => {}
   })
@@ -636,19 +652,13 @@ const toggleChapterRegen = (sectionIndex: number) => {
 
 const updateChapterContent = (section: number, updater: (prev: string) => string) => {
   // 动态更新章节卡片内容（用于流式输出）
+  // 直接更新响应式数据，由 Vue 的 v-html="markdownToHtml(...)" 自动重渲染
   if (!article.value) return
-  const el = document.querySelector(`[data-chapter="${section}"] .chapter-content`)
-  if (el) {
-    el.textContent = updater(el.textContent || '')
+  if (!article.value.chapterContents) {
+    article.value.chapterContents = {} as Record<number, string>
   }
-}
-
-const replaceChapterContent = (section: number, content: string) => {
-  if (!article.value) return
-  const el = document.querySelector(`[data-chapter="${section}"] .chapter-content`) as HTMLElement
-  if (el) {
-    el.innerHTML = markdownToHtml(content)
-  }
+  const prev = article.value.chapterContents[section] || ''
+  article.value.chapterContents[section] = updater(prev)
 }
 
 // 取消重生成输入

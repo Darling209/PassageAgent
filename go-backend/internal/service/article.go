@@ -459,7 +459,9 @@ func (s *ArticleService) ExecutePhase2Async(taskID string) {
 }
 
 // ExecutePhase3Async 阶段3：异步生成正文+配图（用户确认大纲后调用）
-func (s *ArticleService) ExecutePhase3Async(taskID string) {
+// supplementInfo: 重生成场景下的补充信息（为空表示首次生成）
+// episodeToArchive: 重生成场景下成功后的记忆归档请求（nil 表示不归档）
+func (s *ArticleService) ExecutePhase3Async(taskID string, supplementInfo string, episodeToArchive *model.EpisodeArchiveRequest) {
 	useOrchestrator := s.cfg.Agent.Orchestrator.Enabled
 	log.Printf("阶段3异步任务开始, taskId=%s, 使用多智能体编排=%v", taskID, useOrchestrator)
 
@@ -506,9 +508,23 @@ func (s *ArticleService) ExecutePhase3Async(taskID string) {
 		Sections: outlineSections,
 	}
 
+	// 加载用户补充描述
+	state.UserID = article.UserID
+	if article.UserDescription != nil {
+		state.UserDescription = *article.UserDescription
+	}
+
+	// 注入补充信息（重生成场景）
+	if supplementInfo != "" {
+		if state.UserDescription != "" {
+			state.UserDescription = state.UserDescription + "\n\n[用户补充信息] " + supplementInfo
+		} else {
+			state.UserDescription = "[用户补充信息] " + supplementInfo
+		}
+	}
+
 	// [NEW] 记忆注入：构建 Phase3 记忆上下文
 	if s.memorySvc != nil && s.cfg.Memory.Enabled {
-			state.UserID = article.UserID
 		memoryText := s.memorySvc.BuildInjectionText(
 			context.Background(), article.UserID, taskID, "PHASE3_CONTENT",
 			true, true, true, s.cfg.Memory.Injection.MaxEpisodic, s.cfg.Memory.Injection.MaxConversation,
@@ -578,6 +594,12 @@ func (s *ArticleService) ExecutePhase3Async(taskID string) {
 		"taskId": taskID,
 		"stats":  stats,
 	})
+
+	// 归档记忆（重生成场景，仅在成功时归档）
+	if episodeToArchive != nil && s.memorySvc != nil {
+		s.memorySvc.ArchiveEpisode(context.Background(), *episodeToArchive)
+	}
+
 	s.sseManager.Complete(taskID)
 
 	log.Printf("阶段3异步任务完成, taskId=%s", taskID)
@@ -697,7 +719,7 @@ func (s *ArticleService) ConfirmOutline(taskID string, outline []model.OutlineSe
 	}
 
 	// 异步执行阶段3：生成正文+配图
-	go s.ExecutePhase3Async(taskID)
+	go s.ExecutePhase3Async(taskID, "", nil)
 
 	return nil
 }
@@ -841,7 +863,7 @@ func (s *ArticleService) ResumeTask(taskID string, userID int64, isAdmin bool) e
 	case model.PhaseContentGenerating:
 		// 正文阶段 → 从 phase3 继续（编排器内部检查章节检查点）
 		_ = s.store.UpdateStatus(taskID, model.StatusProcessing, nil)
-		go s.ExecutePhase3Async(taskID)
+		go s.ExecutePhase3Async(taskID, "", nil)
 
 	default:
 		return common.ErrParams.WithMessage("未知的任务阶段: " + article.Phase)
@@ -951,6 +973,12 @@ func (s *ArticleService) RegenerateChapter(taskID string, sectionIndex int, supp
 	}
 	if article.Status != model.StatusCompleted {
 		return common.ErrParams.WithMessage("仅已完成文章支持重生成")
+	}
+	if sectionIndex <= 0 {
+		return common.ErrParams.WithMessage("章节索引无效")
+	}
+	if len([]rune(supplementInfo)) > 5000 {
+		return common.ErrParams.WithMessage("补充信息不能超过5000字")
 	}
 	if article.Outline == nil {
 		return common.ErrParams.WithMessage("大纲数据缺失，无法重生成")
@@ -1065,6 +1093,10 @@ func (s *ArticleService) RegenerateFull(taskID string, supplementInfo string, us
 		return common.ErrParams.WithMessage("仅已完成文章支持重生成")
 	}
 
+	if len([]rune(supplementInfo)) > 5000 {
+		return common.ErrParams.WithMessage("补充信息不能超过5000字")
+	}
+
 	s.recordConversationTurn(taskID, userID, "user", "[全文重生成] "+supplementInfo)
 
 	// 清理所有章节级检查点（让 ExecutePhase3Async 重新生成所有章节）
@@ -1080,31 +1112,17 @@ func (s *ArticleService) RegenerateFull(taskID string, supplementInfo string, us
 		}
 	}
 
-	// 将补充信息临时存储到 article 的 UserDescription
-	if article.UserDescription != nil && *article.UserDescription != "" {
-		newDesc := *article.UserDescription + "\n\n[用户补充信息] " + supplementInfo
-		article.UserDescription = &newDesc
-	} else {
-		article.UserDescription = &supplementInfo
+	// 构造记忆归档请求（在 ExecutePhase3Async 成功完成时归档）
+	episodeToArchive := &model.EpisodeArchiveRequest{
+		UserID:      userID,
+		TaskID:      taskID,
+		EpisodeType: model.EpisodeTypeFullRegen,
+		Summary:     fmt.Sprintf("全文重生成: %s", truncateString(supplementInfo, 200)),
+		Importance:  0.8,
 	}
-	s.store.Update(article)
 
-	// 重新执行 Phase 3
-	go s.ExecutePhase3Async(taskID)
-
-	// 异步归档记忆
-	go func() {
-		ctx := context.Background()
-		if s.memorySvc != nil {
-			s.memorySvc.ArchiveEpisode(ctx, model.EpisodeArchiveRequest{
-				UserID:      userID,
-				TaskID:      taskID,
-				EpisodeType: model.EpisodeTypeFullRegen,
-				Summary:     fmt.Sprintf("全文重生成: %s", truncateString(supplementInfo, 200)),
-				Importance:  0.8,
-			})
-		}
-	}()
+	// 重新执行 Phase 3（传入补充信息，不持久化到 UserDescription）
+	go s.ExecutePhase3Async(taskID, supplementInfo, episodeToArchive)
 
 	log.Printf("RegenerateFull: 已触发, taskId=%s", taskID)
 	return nil

@@ -1221,15 +1221,33 @@ func (o *ChapterOrchestrator) checkCoherence(
 		// 提取微调后的内容（去掉 NEEDS_ADJUST 前缀）
 		adjustedContent := strings.TrimPrefix(response, "NEEDS_ADJUST")
 		adjustedContent = strings.TrimSpace(adjustedContent)
-		adjustedContent = strings.TrimPrefix(adjustedContent, "\n")
-		adjustedContent = strings.TrimPrefix(adjustedContent, "：")
-		adjustedContent = strings.TrimPrefix(adjustedContent, ":")
-		adjustedContent = strings.TrimSpace(adjustedContent)
+
+		// 处理 Markdown 代码块围栏
+		if strings.HasPrefix(adjustedContent, "```") {
+			// 去掉开头的 ```\n (或 ```markdown\n 等)
+			firstNewline := strings.Index(adjustedContent, "\n")
+			if firstNewline >= 0 {
+				adjustedContent = adjustedContent[firstNewline+1:]
+			}
+			// 去掉结尾的 ```
+			if idx := strings.LastIndex(adjustedContent, "```"); idx >= 0 {
+				adjustedContent = strings.TrimSpace(adjustedContent[:idx])
+			}
+		} else {
+			// 处理其他分隔符
+			adjustedContent = strings.TrimPrefix(adjustedContent, "\n")
+			adjustedContent = strings.TrimPrefix(adjustedContent, "：")
+			adjustedContent = strings.TrimPrefix(adjustedContent, ":")
+			adjustedContent = strings.TrimSpace(adjustedContent)
+		}
 
 		if adjustedContent != "" {
 			log.Printf("章节 %d: 过渡句已微调", sectionIndex)
 			return true, adjustedContent
 		}
+
+		// 解析失败时记录原始响应并返回原始内容
+		log.Printf("章节 %d: 连贯性检查解析失败，原始响应: %s", sectionIndex, response)
 	}
 
 	return false, newContent

@@ -70,6 +70,12 @@ const (
 	SSEMsgChapterImageGenerating = "CHAPTER_IMAGE_GENERATING" // 单个章节开始生成配图
 	SSEMsgAllChaptersDone       = "ALL_CHAPTERS_DONE"       // 所有章节处理完成，等待合并
 	SSEMsgChapterSkipped        = "CHAPTER_SKIPPED"         // 章节已从检查点恢复（跳过生成）
+
+	// === 重生成相关 SSE 消息 ===
+	SSEMsgChapterRegenerated  = "CHAPTER_REGENERATED"   // 章节重生成完成
+	SSEMsgFullRegenerated     = "FULL_REGENERATED"      // 全文重生成完成
+	SSEMsgCoherenceCheck      = "COHERENCE_CHECK"       // 连贯性检查中
+	SSEMsgRegenerationError   = "REGENERATION_ERROR"    // 重生成错误
 )
 
 // Pexels 相关常量

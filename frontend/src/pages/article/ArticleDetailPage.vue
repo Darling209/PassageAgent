@@ -193,7 +193,7 @@
           </div>
 
           <!-- 文章正文（按章节分段） -->
-          <div v-if="article?.status === 'COMPLETED' && article.chapterContents" class="content-section">
+          <div v-if="article?.status === 'COMPLETED' && computedChapterContents" class="content-section">
             <h2 class="section-title">
               <FileTextOutlined class="section-icon" />
               文章正文
@@ -214,7 +214,7 @@
                 </a-button>
                 <a-spin v-else size="small" />
               </div>
-              <div class="chapter-content markdown-content" v-html="markdownToHtml(article.chapterContents?.[item.section] || '')"></div>
+              <div class="chapter-content markdown-content" v-html="markdownToHtml(computedChapterContents?.[item.section] || '')"></div>
 
               <!-- 章节补充信息输入区 -->
               <Transition name="expand">
@@ -243,7 +243,7 @@
           </div>
 
           <!-- 无 chapterContents 时的降级展示（向后兼容旧文章） -->
-          <div v-else-if="article?.status === 'COMPLETED' && !article.chapterContents" class="content-section">
+          <div v-else-if="article?.status === 'COMPLETED' && !computedChapterContents" class="content-section">
             <h2 class="section-title">
               <FileTextOutlined class="section-icon" />
               文章正文
@@ -275,7 +275,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { message, Modal } from 'ant-design-vue'
 import {
@@ -326,6 +326,42 @@ const regeneratingChapters = ref<Set<number>>(new Set())
 
 // SSE
 let regenEventSource: EventSource | null = null
+
+// 计算章节内容：优先使用 chapterContents，否则从 fullContent 解析
+const computedChapterContents = computed(() => {
+  if (!article.value) return null
+  // 优先使用新版 chapterContents 字段
+  if (article.value.chapterContents && Object.keys(article.value.chapterContents).length > 0) {
+    return article.value.chapterContents
+  }
+  // 旧文章：从 fullContent 解析出各章节内容
+  const fullContent = article.value.fullContent || article.value.content || ''
+  const outline = article.value.outline || []
+  if (!fullContent || outline.length === 0) return null
+
+  const result: Record<number, string> = {}
+  // 按 outline 中每个章节的标题在 fullContent 中定位并切割
+  for (let i = 0; i < outline.length; i++) {
+    const sec = outline[i]
+    const nextSec = outline[i + 1]
+    // 用章节标题（## 开头）定位
+    const titlePattern = `## ${sec.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`
+    const startMatch = fullContent.match(new RegExp(titlePattern))
+    if (!startMatch || startMatch.index === undefined) continue
+
+    const startIdx = startMatch.index
+    let endIdx: number
+    if (nextSec) {
+      const nextPattern = `## ${nextSec.title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`
+      const nextMatch = fullContent.match(new RegExp(nextPattern))
+      endIdx = nextMatch && nextMatch.index !== undefined ? nextMatch.index : fullContent.length
+    } else {
+      endIdx = fullContent.length
+    }
+    result[sec.section] = fullContent.slice(startIdx, endIdx).trim()
+  }
+  return Object.keys(result).length > 0 ? result : null
+})
 
 // Markdown 转 HTML
 const markdownToHtml = (markdown: string) => {

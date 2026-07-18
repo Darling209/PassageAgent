@@ -398,3 +398,59 @@ func (h *ArticleHandler) GetExecutionLogs(c *gin.Context) {
 
 	c.JSON(http.StatusOK, common.Success(stats))
 }
+
+// RegenerateChapter 章节重生成
+func (h *ArticleHandler) RegenerateChapter(c *gin.Context) {
+	var req model.RegenerateChapterRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusOK, common.Error(common.ErrParams))
+		return
+	}
+
+	session := sessions.Default(c)
+	user, err := h.userSvc.GetLoginUser(session)
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+
+	isAdmin := user.UserRole == common.AdminRole
+
+	if err := h.svc.RegenerateChapter(req.TaskID, req.SectionIndex, req.SupplementInfo, user.ID, isAdmin); err != nil {
+		handleError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, common.Success(map[string]interface{}{
+		"taskId":  req.TaskID,
+		"message": "章节重生成已触发，请通过 SSE 监听进度",
+	}))
+}
+
+// RegenerateFull 全文重生成
+func (h *ArticleHandler) RegenerateFull(c *gin.Context) {
+	var req model.RegenerateFullRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusOK, common.Error(common.ErrParams))
+		return
+	}
+
+	session := sessions.Default(c)
+	user, err := h.userSvc.GetLoginUser(session)
+	if err != nil {
+		handleError(c, err)
+		return
+	}
+
+	isAdmin := user.UserRole == common.AdminRole
+
+	if err := h.svc.RegenerateFull(req.TaskID, req.SupplementInfo, user.ID, isAdmin); err != nil {
+		handleError(c, err)
+		return
+	}
+
+	c.JSON(http.StatusOK, common.Success(map[string]interface{}{
+		"taskId":  req.TaskID,
+		"message": "全文重生成已触发，请通过 SSE 监听进度",
+	}))
+}

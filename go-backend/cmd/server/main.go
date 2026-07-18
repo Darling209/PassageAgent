@@ -95,6 +95,8 @@ func main() {
 			article.GET("/:taskId/files", userAuth, application.FileHandler.ListByTask)
 			article.POST("/list", userAuth, application.ArticleHandler.List)
 			article.POST("/delete", userAuth, application.ArticleHandler.Delete)
+			article.POST("/regenerate-chapter", userAuth, application.ArticleHandler.RegenerateChapter)
+			article.POST("/regenerate-full", userAuth, application.ArticleHandler.RegenerateFull)
 		}
 
 		// 文件路由（需要登录）

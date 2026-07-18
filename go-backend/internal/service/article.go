@@ -1270,7 +1270,44 @@ func (s *ArticleService) recordConversationTurn(taskID string, userID int64, rol
 // toolCallJSONPattern 匹配 LLM 输出中夹杂的原始工具调用 JSON
 var toolCallJSONPattern = regexp.MustCompile(`\s*\{[^{}]*"type"\s*:\s*"function"[^{}]*"name"\s*:\s*"(web_search|fact_check|seo_optimize)"[^{}]*\}`)
 
-// sanitizeChapterContent 清理章节内容中的工具调用 JSON 等杂质
+// metaCommentPatterns 匹配 LLM "内心独白"类元文本行
+var metaCommentPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`^(好的|让我|我先|首先|现在).{0,30}(来写|开始|展开|撰写|生成)`),
+	regexp.MustCompile(`^主标题[：:].*`),
+	regexp.MustCompile(`^正文[：:][\s]*$`),
+	regexp.MustCompile(`^非正文.*`),
+	regexp.MustCompile(`^按照推荐工作流程.*`),
+}
+
+// sanitizeChapterContent 清理章节内容中的工具调用 JSON、元文本等杂质
 func sanitizeChapterContent(content string) string {
-	return toolCallJSONPattern.ReplaceAllString(content, "")
+	// 1. 去除工具调用 JSON
+	content = toolCallJSONPattern.ReplaceAllString(content, "")
+
+	// 2. 如果内容含有 Markdown 标题，截取从第一个 ##  开始的部分
+	if idx := strings.Index(content, "\n## "); idx >= 0 {
+		content = content[idx+1:]
+	} else if strings.HasPrefix(content, "## ") {
+		// 内容本身就始于标题，无需处理
+	} else if idx := strings.Index(content, "## "); idx > 0 {
+		content = content[idx:]
+	}
+
+	// 3. 按行清理元文本（"好的我们来写...", "主标题：...", "正文：" 等）
+	lines := strings.Split(content, "\n")
+	var cleaned []string
+	for _, line := range lines {
+		skip := false
+		for _, pat := range metaCommentPatterns {
+			if pat.MatchString(strings.TrimSpace(line)) {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			cleaned = append(cleaned, line)
+		}
+	}
+
+	return strings.TrimSpace(strings.Join(cleaned, "\n"))
 }

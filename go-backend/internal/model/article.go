@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"sync"
 	"time"
 )
@@ -18,6 +19,7 @@ type Article struct {
 	Outline             *string    `gorm:"column:outline;type:json" json:"outline"`
 	Content             *string    `gorm:"column:content;type:text" json:"content"`
 	FullContent         *string    `gorm:"column:fullContent;type:text" json:"fullContent"`
+	ChapterContents     *string    `gorm:"column:chapterContents;type:json" json:"chapterContents"`
 	Images              *string    `gorm:"column:images;type:json" json:"images"`
 	Status              string     `gorm:"column:status;default:PENDING;index:idx_status" json:"status"`
 	Phase               string     `gorm:"column:phase;default:PENDING" json:"phase"` // 当前阶段：PENDING/TITLE_GENERATING/TITLE_SELECTING/OUTLINE_GENERATING/OUTLINE_EDITING/CONTENT_GENERATING
@@ -66,6 +68,7 @@ type ArticleInfo struct {
 	Outline             []OutlineSection `json:"outline"`
 	Content             *string          `json:"content"`
 	FullContent         *string          `json:"fullContent"`
+	ChapterContents     map[int]string   `json:"chapterContents"`
 	Images              []ImageResult    `json:"images"`
 	Status              string           `json:"status"`
 	Phase               string           `json:"phase"` // 当前阶段
@@ -121,6 +124,12 @@ func (a *Article) ToArticleInfo() *ArticleInfo {
 			info.GenerationStats = &stats
 		}
 	}
+	if a.ChapterContents != nil {
+		var cc map[int]string
+		if err := json.Unmarshal([]byte(*a.ChapterContents), &cc); err == nil {
+			info.ChapterContents = cc
+		}
+	}
 
 	return info
 }
@@ -128,6 +137,7 @@ func (a *Article) ToArticleInfo() *ArticleInfo {
 // ArticleState 文章生成状态（智能体间共享）
 type ArticleState struct {
 	TaskID                  string             `json:"taskId"`
+	UserID                  int64              `json:"userId"`              // [NEW] 用户 ID（记忆模块需要）
 	Topic                   string             `json:"topic"`
 	UserDescription         string             `json:"userDescription"`     // 用户补充描述
 	Style                   string             `json:"style"`               // 文章风格
@@ -152,6 +162,9 @@ type ArticleState struct {
 	// === 参考文件相关 [NEW] ===
 	ReferenceMaterials []ReferenceMaterial `json:"referenceMaterials,omitempty"` // 解析后的参考素材
 	HasImageReferences bool                `json:"hasImageReferences"`           // 是否包含图片参考
+
+	// === 记忆模块 [NEW] ===
+	MemoryInjection string `json:"-"` // Prompt 级记忆注入文本（简单 Agent 使用）
 
 	// === 运行时统计采集 ===
 	StartTime             int64           `json:"-"` // 文章生成开始时间（UnixMillis）

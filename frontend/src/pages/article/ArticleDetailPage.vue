@@ -393,9 +393,42 @@ const computedChapterContents = computed(() => {
   return Object.keys(result).length > 0 ? result : null
 })
 
+// 清理 LLM 生成的元文本（旧文章兼容）
+const CLEAN_META_PATTERNS = [
+  /^(好的|让我|我先|首先|现在).{0,30}(来写|开始|展开|撰写|生成)/,
+  /^主标题[：:].*/,
+  /^正文[：:]\s*$/,
+  /^非正文.*/,
+  /^按照推荐工作流程.*/,
+]
+
+const cleanContent = (raw: string): string => {
+  if (!raw) return ''
+  let content = raw
+  // 去除工具调用 JSON
+  content = content.replace(/\s*\{[^{}]*"type"\s*:\s*"function"[^{}]*"name"\s*:\s*"(web_search|fact_check|seo_optimize)"[^{}]*\}/g, '')
+  // 截取从第一个 ## 标题开始
+  const h2Idx = content.indexOf('\n## ')
+  if (h2Idx >= 0) {
+    content = content.slice(h2Idx + 1)
+  } else if (content.indexOf('## ') === 0) {
+    // already starts with heading
+  } else {
+    const anyIdx = content.indexOf('## ')
+    if (anyIdx > 0) content = content.slice(anyIdx)
+  }
+  // 按行去除元文本
+  content = content.split('\n').filter(line => {
+    const trimmed = line.trim()
+    if (!trimmed) return true // keep empty lines
+    return !CLEAN_META_PATTERNS.some(p => p.test(trimmed))
+  }).join('\n')
+  return content.trim()
+}
+
 // Markdown 转 HTML
 const markdownToHtml = (markdown: string) => {
-  return marked(markdown)
+  return marked(cleanContent(markdown))
 }
 
 // 加载文章

@@ -214,7 +214,33 @@
                 </a-button>
                 <a-spin v-else size="small" />
               </div>
-              <div class="chapter-content markdown-content" v-html="markdownToHtml(computedChapterContents?.[item.section] || '')"></div>
+              <div v-if="!showComparison.has(item.section)" class="chapter-content markdown-content" v-html="markdownToHtml(computedChapterContents?.[item.section] || '')"></div>
+
+              <!-- 新旧对比视图 -->
+              <Transition name="expand">
+                <div v-if="showComparison.has(item.section)" class="comparison-view">
+                  <div class="comparison-grid">
+                    <div class="old-panel">
+                      <h4 class="panel-title old-title">旧版本</h4>
+                      <div class="panel-content markdown-content" v-html="markdownToHtml(computedChapterContents?.[item.section] || '')"></div>
+                    </div>
+                    <div class="new-panel">
+                      <h4 class="panel-title new-title">新版本（预览）</h4>
+                      <div class="panel-content markdown-content" v-html="markdownToHtml(chapterPreviews[item.section] || '')"></div>
+                    </div>
+                  </div>
+                  <div class="comparison-actions">
+                    <a-button type="primary" @click="handleSaveChapter(item.section)">
+                      <template #icon><CheckOutlined /></template>
+                      保存新版本
+                    </a-button>
+                    <a-button @click="handleCancelChapter(item.section)">
+                      <template #icon><CloseOutlined /></template>
+                      取消
+                    </a-button>
+                  </div>
+                </div>
+              </Transition>
 
               <!-- 章节补充信息输入区 -->
               <Transition name="expand">
@@ -298,7 +324,7 @@ import {
   CloseOutlined,
   ReloadOutlined
 } from '@ant-design/icons-vue'
-import { getArticle, getExecutionLogs, getTaskFiles, regenerateChapter, regenerateFull } from '@/api/articleController'
+import { getArticle, getExecutionLogs, getTaskFiles, regenerateChapter, regenerateFull, saveChapterContent } from '@/api/articleController'
 import { marked } from 'marked'
 import dayjs from 'dayjs'
 import { connectSSE, closeSSE, type SSEMessage } from '@/utils/sse'
@@ -323,6 +349,10 @@ const regeneratingFull = ref(false)
 const expandingChapterIndex = ref<number | null>(null)
 const chapterSupplements = ref<Record<number, string>>({})
 const regeneratingChapters = ref<Set<number>>(new Set())
+
+// 预览对比状态
+const chapterPreviews = ref<Record<number, string>>({})
+const showComparison = ref<Set<number>>(new Set())
 
 // SSE
 let regenEventSource: EventSource | null = null
@@ -615,6 +645,43 @@ const handleRegenerateChapter = async (sectionIndex: number) => {
   }
 }
 
+// 保存预览的章节内容
+const handleSaveChapter = async (section: number) => {
+  const newContent = chapterPreviews.value[section]
+  if (!newContent || !article.value) return
+  try {
+    await saveChapterContent({
+      taskId: article.value.taskId!,
+      sectionIndex: section,
+      content: newContent
+    })
+    // 更新本地 article 数据
+    if (article.value.chapterContents) {
+      article.value.chapterContents = {
+        ...article.value.chapterContents,
+        [section]: newContent
+      }
+    }
+    delete chapterPreviews.value[section]
+    chapterPreviews.value = { ...chapterPreviews.value }
+    const set = new Set(showComparison.value)
+    set.delete(section)
+    showComparison.value = set
+    message.success('章节已保存')
+  } catch (error) {
+    message.error((error as Error).message || '保存失败')
+  }
+}
+
+// 取消保存预览的章节内容
+const handleCancelChapter = (section: number) => {
+  delete chapterPreviews.value[section]
+  chapterPreviews.value = { ...chapterPreviews.value }
+  const set = new Set(showComparison.value)
+  set.delete(section)
+  showComparison.value = set
+}
+
 // SSE 处理重生成进度
 const connectRegenSSE = () => {
   if (!article.value) return
@@ -624,19 +691,26 @@ const connectRegenSSE = () => {
     onMessage: (msg: SSEMessage) => {
       switch (msg.type) {
         case 'CHAPTER_STREAMING':
-          // 实时更新对应章节内容（更新响应式数据，由 Vue 的 v-html 重渲染）
-          updateChapterContent(msg.section, (prev: string) => prev + msg.content)
+          // 流式更新到预览区域
+          if (!chapterPreviews.value[msg.section]) {
+            chapterPreviews.value[msg.section] = ''
+          }
+          chapterPreviews.value[msg.section] += msg.content
           break
         case 'CHAPTER_REGENERATED':
-          // 章节重生成完成 → Vue 响应式 + loadArticle 处理重渲染
-          if (article.value) {
+          if (msg.isPreview) {
+            // 预览模式：存储到预览区，不自动保存
+            chapterPreviews.value = { ...chapterPreviews.value, [msg.section]: msg.content || '' }
+            const set = new Set(showComparison.value)
+            set.add(msg.section)
+            showComparison.value = set
+            const s = new Set(regeneratingChapters.value)
+            s.delete(msg.section)
+            regeneratingChapters.value = s
+          } else {
+            // 非预览模式：直接更新（兼容旧版）
             updateChapterContent(msg.section, () => msg.content || '')
           }
-          const set = new Set(regeneratingChapters.value)
-          set.delete(msg.section)
-          regeneratingChapters.value = set
-          // 刷新文章数据
-          loadArticle()
           break
         case 'FULL_REGENERATED':
           regeneratingFull.value = false
@@ -1388,6 +1462,60 @@ onBeforeUnmount(() => {
     .ant-btn {
       border-radius: var(--radius-md);
     }
+  }
+}
+
+.comparison-view {
+  margin-top: 16px;
+  border-top: 2px solid var(--color-primary);
+  padding-top: 16px;
+
+  .comparison-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+    margin-bottom: 16px;
+
+    @media (max-width: 768px) {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .old-panel, .new-panel {
+    border-radius: var(--radius-md);
+    overflow: hidden;
+    border: 1px solid var(--color-border);
+  }
+
+  .panel-title {
+    padding: 8px 14px;
+    margin: 0;
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .old-title {
+    background: #fff2f0;
+    color: #cf1322;
+  }
+
+  .new-title {
+    background: #f6ffed;
+    color: #389e0d;
+  }
+
+  .panel-content {
+    padding: 12px 14px;
+    max-height: 400px;
+    overflow-y: auto;
+    background: white;
+    font-size: 14px;
+  }
+
+  .comparison-actions {
+    display: flex;
+    gap: 8px;
+    justify-content: flex-end;
   }
 }
 

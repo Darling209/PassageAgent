@@ -156,6 +156,19 @@ export async function getProgress(
   })
 }
 
+/** 保存章节内容 POST /article/save-chapter */
+export async function saveChapterContent(
+  body: API.SaveChapterContentRequest,
+  options?: { [key: string]: any }
+) {
+  return request<API.BaseResponseVoid>('/article/save-chapter', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    data: body,
+    ...(options || {}),
+  })
+}
+
 /** 重生成单个章节 POST /article/regenerate-chapter */
 export async function regenerateChapter(
   body: API.RegenerateChapterRequest,

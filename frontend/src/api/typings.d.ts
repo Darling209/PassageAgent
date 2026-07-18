@@ -36,6 +36,12 @@ declare namespace API {
     supplementInfo: string
   }
 
+  type SaveChapterContentRequest = {
+    taskId: string
+    sectionIndex: number
+    content: string
+  }
+
   type ArticleAiModifyOutlineRequest = {
     taskId?: string
     modifySuggestion?: string

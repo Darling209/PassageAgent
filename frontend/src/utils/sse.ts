@@ -30,7 +30,7 @@ export const connectSSE = (taskId: string, options: SSEOptions): EventSource => 
       
       // 检查是否完成
       if (message.type === 'ALL_COMPLETE' || message.type === 'ERROR'
-          || message.type === 'CHAPTER_REGENERATED' || message.type === 'FULL_REGENERATED'
+          || message.type === 'FULL_REGENERATED'
           || message.type === 'REGENERATION_ERROR') {
         eventSource.close()
         onComplete?.()

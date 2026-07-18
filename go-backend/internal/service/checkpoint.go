@@ -164,6 +164,13 @@ func (s *CheckpointService) CleanupCheckpoints(taskID string) {
 	}
 }
 
+// DeleteCheckpoint 删除单个检查点
+func (s *CheckpointService) DeleteCheckpoint(taskID, key string) {
+	if err := s.store.Delete(taskID, key); err != nil {
+		log.Printf("删除检查点失败, taskId=%s, key=%s, error=%v", taskID, key, err)
+	}
+}
+
 // HasAnyCheckpoint 检查任务是否有检查点记录
 func (s *CheckpointService) HasAnyCheckpoint(taskID string) bool {
 	cps, err := s.store.ListByTaskID(taskID)

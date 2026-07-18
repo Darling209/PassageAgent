@@ -179,10 +179,11 @@ func (s *ArticleAgentService) agent1GenerateTitle(ctx context.Context, state *ai
 
 // truncateString 截断字符串用于日志
 func truncateString(s string, maxLen int) string {
-	if len(s) <= maxLen {
+	runes := []rune(s)
+	if len(runes) <= maxLen {
 		return s
 	}
-	return s[:maxLen]
+	return string(runes[:maxLen]) + "..."
 }
 
 // executeWebSearch 执行联网搜索（搜索失败不中断流程）
@@ -260,6 +261,7 @@ func (s *ArticleAgentService) agent3GenerateContent(ctx context.Context, state *
 	prompt = strings.ReplaceAll(prompt, "{outline}", string(outlineJSON))
 	prompt = strings.ReplaceAll(prompt, "{searchResultsSection}", s.buildSearchResultsSection(state.SearchResults))
 	prompt = strings.ReplaceAll(prompt, "{referenceMaterialsFullSection}", common.BuildFullReferenceSection(state.ReferenceMaterials))
+	prompt = strings.ReplaceAll(prompt, "{memoryContext}", state.MemoryInjection) // [NEW]
 	agentLog.Prompt = &prompt
 
 	// 使用 eino Stream API 进行流式生成
@@ -674,6 +676,7 @@ func (s *ArticleAgentService) agent1GenerateTitleOptions(ctx context.Context, st
 
 	prompt := strings.ReplaceAll(common.Agent1TitlePrompt, "{topic}", state.Topic)
 	prompt = strings.ReplaceAll(prompt, "{referenceMaterialsSection}", common.BuildTextOnlyReferenceSection(state.ReferenceMaterials))
+	prompt = strings.ReplaceAll(prompt, "{memoryContext}", state.MemoryInjection) // [NEW]
 	prompt += s.getStylePrompt(state.Style)
 	agentLog.Prompt = &prompt
 

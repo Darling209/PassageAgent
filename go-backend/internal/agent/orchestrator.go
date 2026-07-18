@@ -50,6 +50,7 @@ func NewArticleAgentOrchestrator(
 	imageStrategy *service.ImageServiceStrategy,
 	searchService *service.WebSearchService,
 	checkpointSvc *service.CheckpointService,
+	memoryService *service.MemoryService, // [NEW]
 ) *ArticleAgentOrchestrator {
 	// 创建 eino Tools
 	webSearchTool := tools.NewWebSearchTool(searchService, sseManager)
@@ -68,14 +69,14 @@ func NewArticleAgentOrchestrator(
 		// 🔄 升级：ContentAgentWithTool 替代原来的 ContentGeneratorAgent + WebSearchAgent
 		contentGenerator: agents.NewContentAgentWithTool(
 			chatModel, webSearchTool, factCheckTool, seoTool,
-			agentLogService, sseManager,
+			agentLogService, sseManager, memoryService,
 		),
 		imageAnalyzer:          agents.NewImageAnalyzerAgent(chatModel, agentLogService),
 		parallelImageGenerator: parallel.NewParallelImageGenerator(imageStrategy),
 		contentMerger:          agents.NewContentMergerAgent(agentLogService),
 		// === 升级：章节并行编排 ===
 		chapterOrchestrator: NewChapterOrchestrator(
-			cfg, chatModel, agentLogService, sseManager, imageStrategy, searchService, checkpointSvc,
+			cfg, chatModel, agentLogService, sseManager, imageStrategy, searchService, checkpointSvc, memoryService,
 		),
 		chapterMerger: NewContentMergerAgent(agentLogService),
 	}
@@ -246,4 +247,15 @@ func (o *ArticleAgentOrchestrator) sendMessage(taskID string, data interface{}) 
 	default:
 		log.Printf("警告：不支持的消息类型: %T", v)
 	}
+}
+
+// RegenerateSingleChapter 重生成单个章节
+func (o *ArticleAgentOrchestrator) RegenerateSingleChapter(ctx context.Context, state *aimodel.ArticleState, sectionIndex int, supplementInfo string) (*aimodel.ChapterResult, error) {
+	log.Printf("RegenerateSingleChapter: 开始重生成章节, taskId=%s, section=%d", state.TaskID, sectionIndex)
+
+	if o.chapterOrchestrator == nil {
+		return nil, fmt.Errorf("chapter orchestrator not initialized")
+	}
+
+	return o.chapterOrchestrator.RegenerateSingleChapter(ctx, state, sectionIndex, supplementInfo)
 }

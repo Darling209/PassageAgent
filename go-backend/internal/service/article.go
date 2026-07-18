@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"mime/multipart"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,6 +29,7 @@ type ArticleService struct {
 	sseManager    *common.SSEManager
 	checkpointSvc *CheckpointService    // 检查点服务
 	fileService   *FileService          // 文件管理服务
+	memorySvc     *MemoryService        // [NEW] 记忆服务
 }
 
 // AgentOrchestrator 智能体编排器接口（用于依赖注入）
@@ -35,6 +37,8 @@ type AgentOrchestrator interface {
 	ExecutePhase1(ctx context.Context, state *model.ArticleState) error
 	ExecutePhase2(ctx context.Context, state *model.ArticleState, streamHandler func(string)) error
 	ExecutePhase3(ctx context.Context, state *model.ArticleState, streamHandler func(string)) error
+	// RegenerateSingleChapter 重生成单个章节（含连贯性检查）
+	RegenerateSingleChapter(ctx context.Context, state *model.ArticleState, sectionIndex int, supplementInfo string) (*model.ChapterResult, error)
 }
 
 // NewArticleService 创建文章服务
@@ -47,6 +51,7 @@ func NewArticleService(
 	sseManager *common.SSEManager,
 	checkpointSvc *CheckpointService,
 	fileService *FileService,
+	memorySvc *MemoryService, // [NEW]
 ) *ArticleService {
 	return &ArticleService{
 		store:         st,
@@ -57,6 +62,7 @@ func NewArticleService(
 		sseManager:    sseManager,
 		checkpointSvc: checkpointSvc,
 		fileService:   fileService,
+		memorySvc:     memorySvc,
 	}
 }
 
@@ -290,6 +296,19 @@ func (s *ArticleService) ExecutePhase1Async(taskID, topic, style string, referen
 		StartTime:           time.Now().UnixMilli(),
 	}
 
+	// [NEW] 记忆注入：构建 Phase1 记忆上下文
+	if s.memorySvc != nil && s.cfg.Memory.Enabled {
+		article, _ := s.store.GetByTaskID(taskID)
+		if article != nil {
+			state.UserID = article.UserID
+			memoryText := s.memorySvc.BuildInjectionText(
+				context.Background(), article.UserID, taskID, "PHASE1_TITLE",
+				true, true, false, s.cfg.Memory.Injection.MaxEpisodic, 0,
+			)
+			state.MemoryInjection = memoryText
+		}
+	}
+
 	// 执行智能体1：生成标题方案（根据配置选择执行方式）
 	ctx := context.Background()
 	var err error
@@ -377,6 +396,16 @@ func (s *ArticleService) ExecutePhase2Async(taskID string) {
 	state.Title = &model.TitleResult{
 		MainTitle: *article.MainTitle,
 		SubTitle:  *article.SubTitle,
+	}
+
+	// [NEW] 记忆注入：构建 Phase2 记忆上下文
+			state.UserID = article.UserID
+	if s.memorySvc != nil && s.cfg.Memory.Enabled {
+		memoryText := s.memorySvc.BuildInjectionText(
+			context.Background(), article.UserID, taskID, "PHASE2_OUTLINE",
+			true, true, false, s.cfg.Memory.Injection.MaxEpisodic, 0,
+		)
+		state.MemoryInjection = memoryText
 	}
 
 	// 执行智能体2：生成大纲（根据配置选择执行方式）
@@ -477,6 +506,16 @@ func (s *ArticleService) ExecutePhase3Async(taskID string) {
 		Sections: outlineSections,
 	}
 
+	// [NEW] 记忆注入：构建 Phase3 记忆上下文
+	if s.memorySvc != nil && s.cfg.Memory.Enabled {
+			state.UserID = article.UserID
+		memoryText := s.memorySvc.BuildInjectionText(
+			context.Background(), article.UserID, taskID, "PHASE3_CONTENT",
+			true, true, true, s.cfg.Memory.Injection.MaxEpisodic, s.cfg.Memory.Injection.MaxConversation,
+		)
+		state.MemoryInjection = memoryText
+	}
+
 	// 执行智能体3-6：生成正文+配图（根据配置选择执行方式）
 	// 多智能体编排模式支持配图并行生成
 	ctx := context.Background()
@@ -562,6 +601,22 @@ func (s *ArticleService) saveArticle(taskID string, state *model.ArticleState, s
 	article.Outline = &outlineStr
 	article.Content = &state.Content
 	article.FullContent = &state.FullContent
+
+	// 保存章节独立内容
+	if state.ChapterResults != nil && len(state.ChapterResults) > 0 {
+		cc := make(map[int]string, len(state.ChapterResults))
+		for idx, result := range state.ChapterResults {
+			if result.ContentWithPlaceholders != "" {
+				cc[idx] = result.ContentWithPlaceholders
+			} else {
+				cc[idx] = result.Content
+			}
+		}
+		ccJSON, _ := json.Marshal(cc)
+		ccStr := string(ccJSON)
+		article.ChapterContents = &ccStr
+	}
+
 	article.Images = &imagesStr
 	article.CompletedTime = &now
 
@@ -883,4 +938,263 @@ func (s *ArticleService) loadReferenceMaterials(taskID string) ([]model.Referenc
 // isVipOrAdmin 判断是否为 VIP 或管理员
 func (s *ArticleService) isVipOrAdmin(user *model.User) bool {
 	return user.UserRole == common.AdminRole || user.UserRole == common.VIPRole
+}
+
+// RegenerateChapter 重新生成单个章节
+func (s *ArticleService) RegenerateChapter(taskID string, sectionIndex int, supplementInfo string, userID int64, isAdmin bool) error {
+	article, err := s.store.GetByTaskID(taskID)
+	if err != nil {
+		return common.ErrNotFound.WithMessage("文章不存在")
+	}
+	if !isAdmin && article.UserID != userID {
+		return common.ErrNoAuth
+	}
+	if article.Status != model.StatusCompleted {
+		return common.ErrParams.WithMessage("仅已完成文章支持重生成")
+	}
+	if article.Outline == nil {
+		return common.ErrParams.WithMessage("大纲数据缺失，无法重生成")
+	}
+
+	var outline []model.OutlineSection
+	if err := json.Unmarshal([]byte(*article.Outline), &outline); err != nil {
+		return common.ErrParams.WithMessage("大纲数据解析失败")
+	}
+	found := false
+	for i := range outline {
+		if outline[i].Section == sectionIndex {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return common.ErrParams.WithMessage(fmt.Sprintf("章节 %d 不存在", sectionIndex))
+	}
+
+	s.recordConversationTurn(taskID, userID, "user", "[章节重生成] section="+strconv.Itoa(sectionIndex)+" "+supplementInfo)
+
+	state, err := s.rebuildArticleState(article)
+	if err != nil {
+		return common.ErrOperation.WithMessage("重建文章状态失败: " + err.Error())
+	}
+	state.UserID = userID
+
+	go func() {
+		ctx := context.Background()
+
+		// 注入记忆
+		if s.memorySvc != nil && s.cfg.Memory.Enabled {
+			memoryText := s.memorySvc.BuildInjectionText(
+				ctx, userID, taskID, "PHASE3_CONTENT",
+				true, true, true,
+				s.cfg.Memory.Injection.MaxEpisodic,
+				s.cfg.Memory.Injection.MaxConversation,
+			)
+			state.MemoryInjection = memoryText
+		}
+
+		result, err := s.orchestrator.RegenerateSingleChapter(ctx, state, sectionIndex, supplementInfo)
+		if err != nil {
+			log.Printf("RegenerateChapter: 失败, taskId=%s, section=%d, err=%v", taskID, sectionIndex, err)
+			s.sseManager.Send(taskID, map[string]interface{}{
+				"type":    common.SSEMsgRegenerationError,
+				"section": sectionIndex,
+				"message": err.Error(),
+			})
+			return
+		}
+
+		// 更新 ChapterContents map
+		var chapterContentsMap map[int]string
+		if article.ChapterContents != nil {
+			json.Unmarshal([]byte(*article.ChapterContents), &chapterContentsMap)
+		}
+		if chapterContentsMap == nil {
+			chapterContentsMap = make(map[int]string)
+		}
+		if result.ContentWithPlaceholders != "" {
+			chapterContentsMap[sectionIndex] = result.ContentWithPlaceholders
+		} else {
+			chapterContentsMap[sectionIndex] = result.Content
+		}
+		ccJSON, _ := json.Marshal(chapterContentsMap)
+		ccStr := string(ccJSON)
+
+		// 重新合并 FullContent
+		fullContent := s.mergeChapterContents(outline, chapterContentsMap)
+
+		// 持久化
+		article.ChapterContents = &ccStr
+		article.FullContent = &fullContent
+		if article.Content == nil || *article.Content == "" {
+			article.Content = &fullContent
+		}
+		if err := s.store.Update(article); err != nil {
+			log.Printf("RegenerateChapter: 持久化失败: %v", err)
+		}
+
+		// 记忆归档
+		s.recordConversationTurn(taskID, userID, "assistant",
+			fmt.Sprintf("[章节 %d 已重生成] 长度=%d", sectionIndex, len([]rune(result.Content))))
+		if s.memorySvc != nil {
+			s.memorySvc.ArchiveEpisode(ctx, model.EpisodeArchiveRequest{
+				UserID:      userID,
+				TaskID:      taskID,
+				EpisodeType: model.EpisodeTypeChapterRegen,
+				Summary:     fmt.Sprintf("章节%d(%s)重生成: %s", sectionIndex, state.Outline.Sections[sectionIndex-1].Title, truncateString(supplementInfo, 200)),
+				Importance:  0.7,
+			})
+		}
+
+		log.Printf("RegenerateChapter: 完成, taskId=%s, section=%d", taskID, sectionIndex)
+	}()
+
+	return nil
+}
+
+// RegenerateFull 重新生成全文（保留大纲）
+func (s *ArticleService) RegenerateFull(taskID string, supplementInfo string, userID int64, isAdmin bool) error {
+	article, err := s.store.GetByTaskID(taskID)
+	if err != nil {
+		return common.ErrNotFound.WithMessage("文章不存在")
+	}
+	if !isAdmin && article.UserID != userID {
+		return common.ErrNoAuth
+	}
+	if article.Status != model.StatusCompleted {
+		return common.ErrParams.WithMessage("仅已完成文章支持重生成")
+	}
+
+	s.recordConversationTurn(taskID, userID, "user", "[全文重生成] "+supplementInfo)
+
+	// 清理所有章节级检查点（让 ExecutePhase3Async 重新生成所有章节）
+	if s.checkpointSvc != nil {
+		var outline []model.OutlineSection
+		if article.Outline != nil {
+			json.Unmarshal([]byte(*article.Outline), &outline)
+		}
+		for _, sec := range outline {
+			s.checkpointSvc.DeleteCheckpoint(taskID, model.ChapterCheckpointKey(sec.Section, "CONTENT"))
+			s.checkpointSvc.DeleteCheckpoint(taskID, model.ChapterCheckpointKey(sec.Section, "IMAGE_REQS"))
+			s.checkpointSvc.DeleteCheckpoint(taskID, model.ChapterCheckpointKey(sec.Section, "IMAGES"))
+		}
+	}
+
+	// 将补充信息临时存储到 article 的 UserDescription
+	if article.UserDescription != nil && *article.UserDescription != "" {
+		newDesc := *article.UserDescription + "\n\n[用户补充信息] " + supplementInfo
+		article.UserDescription = &newDesc
+	} else {
+		article.UserDescription = &supplementInfo
+	}
+	s.store.Update(article)
+
+	// 重新执行 Phase 3
+	go s.ExecutePhase3Async(taskID)
+
+	// 异步归档记忆
+	go func() {
+		ctx := context.Background()
+		if s.memorySvc != nil {
+			s.memorySvc.ArchiveEpisode(ctx, model.EpisodeArchiveRequest{
+				UserID:      userID,
+				TaskID:      taskID,
+				EpisodeType: model.EpisodeTypeFullRegen,
+				Summary:     fmt.Sprintf("全文重生成: %s", truncateString(supplementInfo, 200)),
+				Importance:  0.8,
+			})
+		}
+	}()
+
+	log.Printf("RegenerateFull: 已触发, taskId=%s", taskID)
+	return nil
+}
+
+// rebuildArticleState 从 Article DB 记录重建 ArticleState
+func (s *ArticleService) rebuildArticleState(article *model.Article) (*model.ArticleState, error) {
+	state := &model.ArticleState{
+		TaskID:    article.TaskID,
+		Topic:     article.Topic,
+		Style:     article.Style,
+		Phase:     model.PhaseContentGenerating,
+		StartTime: time.Now().UnixMilli(),
+	}
+
+	if article.MainTitle != nil {
+		state.Title = &model.TitleResult{
+			MainTitle: *article.MainTitle,
+		}
+		if article.SubTitle != nil {
+			state.Title.SubTitle = *article.SubTitle
+		}
+	}
+
+	if article.Outline != nil {
+		var sections []model.OutlineSection
+		if err := json.Unmarshal([]byte(*article.Outline), &sections); err != nil {
+			return nil, err
+		}
+		state.Outline = &model.OutlineResult{Sections: sections}
+	}
+
+	if article.EnabledImageMethods != nil {
+		json.Unmarshal([]byte(*article.EnabledImageMethods), &state.EnabledImageMethods)
+	}
+
+	// 加载已有的 ChapterResults（用于连贯性检查的前后章节上下文）
+	if article.ChapterContents != nil {
+		var cc map[int]string
+		if err := json.Unmarshal([]byte(*article.ChapterContents), &cc); err == nil {
+			state.ChapterResults = make(map[int]*model.ChapterResult)
+			for idx, content := range cc {
+				sectionTitle := ""
+				if state.Outline != nil {
+					for _, s := range state.Outline.Sections {
+						if s.Section == idx {
+							sectionTitle = s.Title
+							break
+						}
+					}
+				}
+				state.ChapterResults[idx] = &model.ChapterResult{
+					Section: idx,
+					Title:   sectionTitle,
+					Content: content,
+					Status:  model.ChapterStatusContentDone,
+				}
+			}
+		}
+	}
+
+	// 设置 UserID
+	state.UserID = article.UserID
+
+	return state, nil
+}
+
+// mergeChapterContents 按大纲顺序合并各章节内容为 FullContent
+func (s *ArticleService) mergeChapterContents(outline []model.OutlineSection, chapterContents map[int]string) string {
+	var parts []string
+	for _, sec := range outline {
+		if content, ok := chapterContents[sec.Section]; ok && content != "" {
+			parts = append(parts, content)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// [NEW] recordConversationTurn - ji yi mo kuai
+func (s *ArticleService) recordConversationTurn(taskID string, userID int64, role, content string) {
+	if s.memorySvc == nil {
+		return
+	}
+	ctx := context.Background()
+	lastIdx, _ := s.memorySvc.GetLastTurnIndex(ctx, taskID)
+	_ = s.memorySvc.RecordTurn(ctx, model.MemoryConversation{
+		TaskID:    taskID,
+		UserID:    userID,
+		TurnIndex: lastIdx + 1,
+		Role:      role,
+		Content:   content,
+	})
 }

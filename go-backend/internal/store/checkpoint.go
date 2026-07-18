@@ -64,6 +64,13 @@ func (s *CheckpointStore) DeleteByTaskID(taskID string) error {
 		Delete(&model.ArticleCheckpoint{}).Error
 }
 
+// Delete 删除指定检查点（按 taskId + checkpointKey）
+func (s *CheckpointStore) Delete(taskID, key string) error {
+	return s.db.
+		Where("taskId = ? AND checkpointKey = ?", taskID, key).
+		Delete(&model.ArticleCheckpoint{}).Error
+}
+
 // FindOrphanTaskIDs 查找孤儿任务 ID（周期性扫描用）
 // 返回所有状态为 PROCESSING 且 updateTime 超过指定时间的 taskId
 // since 参数用于防止误判仍然在运行中的慢任务

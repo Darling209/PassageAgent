@@ -222,7 +222,7 @@
                   <div class="comparison-grid">
                     <div class="old-panel">
                       <h4 class="panel-title old-title">旧版本</h4>
-                      <div class="panel-content markdown-content" v-html="markdownToHtml(computedChapterContents?.[item.section] || '')"></div>
+                      <div class="panel-content markdown-content" v-html="markdownToHtml(chapterSnapshots[item.section] || '')"></div>
                     </div>
                     <div class="new-panel">
                       <h4 class="panel-title new-title">新版本（预览）</h4>
@@ -352,6 +352,7 @@ const regeneratingChapters = ref<Set<number>>(new Set())
 
 // 预览对比状态
 const chapterPreviews = ref<Record<number, string>>({})
+const chapterSnapshots = ref<Record<number, string>>({})  // 旧版本快照（发起重生成时锁定）
 const showComparison = ref<Set<number>>(new Set())
 
 // SSE
@@ -660,6 +661,15 @@ const handleRegenerateChapter = async (sectionIndex: number) => {
   newSet.add(sectionIndex)
   regeneratingChapters.value = newSet
 
+  // 快照旧版本内容（在调用 API 之前锁定）
+  const oldContent = computedChapterContents.value?.[sectionIndex] || ''
+  chapterSnapshots.value = { ...chapterSnapshots.value, [sectionIndex]: oldContent }
+  // 清空该章节的预览缓存（如果之前有）
+  if (chapterPreviews.value[sectionIndex]) {
+    delete chapterPreviews.value[sectionIndex]
+    chapterPreviews.value = { ...chapterPreviews.value }
+  }
+
   try {
     await regenerateChapter({
       taskId: article.value.taskId!,
@@ -701,6 +711,8 @@ const handleSaveChapter = async (section: number) => {
     }
     delete chapterPreviews.value[section]
     chapterPreviews.value = { ...chapterPreviews.value }
+    delete chapterSnapshots.value[section]
+    chapterSnapshots.value = { ...chapterSnapshots.value }
     const set = new Set(showComparison.value)
     set.delete(section)
     showComparison.value = set
@@ -714,6 +726,8 @@ const handleSaveChapter = async (section: number) => {
 const handleCancelChapter = (section: number) => {
   delete chapterPreviews.value[section]
   chapterPreviews.value = { ...chapterPreviews.value }
+  delete chapterSnapshots.value[section]
+  chapterSnapshots.value = { ...chapterSnapshots.value }
   const set = new Set(showComparison.value)
   set.delete(section)
   showComparison.value = set

@@ -1043,11 +1043,8 @@ func (s *ArticleService) RegenerateChapter(taskID string, sectionIndex int, supp
 		}
 
 		// 发送预览内容（不持久化，等待用户保存确认）
-		newContent := result.Content
-		if result.ContentWithPlaceholders != "" {
-			newContent = result.ContentWithPlaceholders
-		}
-		newContent = sanitizeChapterContent(newContent)
+		// result.Content 已由编排器完成占位符→图片替换，直接使用
+		newContent := sanitizeChapterContent(result.Content)
 		s.sseManager.Send(taskID, map[string]interface{}{
 			"type":      common.SSEMsgChapterRegenerated,
 			"section":   sectionIndex,

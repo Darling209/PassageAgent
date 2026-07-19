@@ -204,7 +204,33 @@ func (o *ChapterOrchestrator) RegenerateSingleChapter(
 	needAdjust, adjustedContent := o.checkCoherence(ctx, state, sectionIndex, content)
 	if needAdjust {
 		result.Content = adjustedContent
+		content = adjustedContent
 		log.Printf("RegenerateSingleChapter: 章节 %d 过渡句已微调", sectionIndex)
+	}
+
+	// 配图分析 + 生成（与 processChapter 保持一致的流水线）
+	imagePerChapter := o.cfg.Generation.ImagePerChapterEnabled
+	if imagePerChapter {
+		imageReqs, contentWithPlaceholders, _ := o.doAnalyzeImages(ctx, state, *targetSection, result)
+		if len(imageReqs) > 0 {
+			result.ImageRequirements = imageReqs
+			result.ContentWithPlaceholders = contentWithPlaceholders
+			images := o.doGenerateImages(ctx, state, imageReqs, sectionIndex)
+			result.Images = images
+			// 替换占位符为实际图片
+			finalContent := contentWithPlaceholders
+			if finalContent == "" {
+				finalContent = content
+			}
+			for _, img := range images {
+				if img.PlaceholderID != "" {
+					imageMarkdown := fmt.Sprintf("![%s](%s)", img.Description, img.URL)
+					finalContent = strings.ReplaceAll(finalContent, img.PlaceholderID, imageMarkdown)
+				}
+			}
+			result.Content = finalContent
+			result.Status = aimodel.ChapterStatusImagesDone
+		}
 	}
 
 	// 重生成完成，预览事件由 service 层统一发送（含 isPreview 标记）

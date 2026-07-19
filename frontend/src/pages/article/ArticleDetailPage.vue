@@ -702,13 +702,8 @@ const handleSaveChapter = async (section: number) => {
       sectionIndex: section,
       content: newContent
     })
-    // 更新本地 article 数据
-    if (article.value.chapterContents) {
-      article.value.chapterContents = {
-        ...article.value.chapterContents,
-        [section]: newContent
-      }
-    }
+    // 重新加载文章获取最新状态
+    await loadArticle()
     delete chapterPreviews.value[section]
     chapterPreviews.value = { ...chapterPreviews.value }
     delete chapterSnapshots.value[section]

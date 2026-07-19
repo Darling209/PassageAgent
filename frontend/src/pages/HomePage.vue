@@ -56,6 +56,19 @@ const loadRecentArticles = async () => {
   }
 }
 
+// 提取文章封面图
+const getCoverImage = (article: API.ArticleVO): string | null => {
+  if (article.images && article.images.length > 0 && article.images[0].url) {
+    return article.images[0].url
+  }
+  const content = article.fullContent || article.content
+  if (content) {
+    const match = content.match(/!\[.*?\]\((https?:\/\/[^\s)]+)\)/)
+    if (match) return match[1]
+  }
+  return null
+}
+
 // 格式化时间
 const formatTime = (time: string | undefined) => {
   if (!time) return '--'
@@ -193,8 +206,8 @@ onMounted(() => {
             >
               <div class="article-cover">
                 <img
-                  v-if="article.coverImage"
-                  :src="article.coverImage"
+                  v-if="getCoverImage(article)"
+                  :src="getCoverImage(article)"
                   :alt="article.mainTitle"
                 />
                 <div v-else class="cover-placeholder">

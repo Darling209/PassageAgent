@@ -207,15 +207,7 @@ func (o *ChapterOrchestrator) RegenerateSingleChapter(
 		log.Printf("RegenerateSingleChapter: 章节 %d 过渡句已微调", sectionIndex)
 	}
 
-	// 通知前端：重生成完成
-	if o.sseManager != nil {
-		o.sseManager.Send(taskID, map[string]interface{}{
-			"type":         common.SSEMsgChapterRegenerated,
-			"section":      sectionIndex,
-			"sectionTitle": targetSection.Title,
-			"content":      result.Content,
-		})
-	}
+	// 重生成完成，预览事件由 service 层统一发送（含 isPreview 标记）
 
 	return result, nil
 }

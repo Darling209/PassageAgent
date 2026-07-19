@@ -681,7 +681,11 @@ const handleRegenerateChapter = async (sectionIndex: number) => {
 // 保存预览的章节内容
 const handleSaveChapter = async (section: number) => {
   const newContent = chapterPreviews.value[section]
-  if (!newContent || !article.value) return
+  if (!article.value) return
+  if (!newContent) {
+    message.error('预览内容为空，无法保存')
+    return
+  }
   try {
     await saveChapterContent({
       taskId: article.value.taskId!,

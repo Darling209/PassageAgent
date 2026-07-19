@@ -70,3 +70,7 @@ frontend/src/config/env.ts
 *~
 
 .claude/**
+.superpowers/
+.agents/
+.workbuddy/
+skills-lock.json

@@ -16,6 +16,7 @@ type Config struct {
 	AI         AIConfig         `mapstructure:"ai"`
 	Agent      AgentConfig      `mapstructure:"agent"`
 	Generation GenerationConfig `mapstructure:"generation"`
+	Memory     MemoryConfig     `mapstructure:"memory"`
 	Pexels     PexelsConfig     `mapstructure:"pexels"`
 	Iconify    IconifyConfig    `mapstructure:"iconify"`
 	Mermaid    MermaidConfig    `mapstructure:"mermaid"`
@@ -174,6 +175,45 @@ type GenerationConfig struct {
 	CoherenceCheckEnabled bool `mapstructure:"coherence_check_enabled"` // 全文连贯性审核，默认 false
 }
 
+// MemoryConfig 记忆模块配置
+type MemoryConfig struct {
+	Enabled       bool              `mapstructure:"enabled"`
+	Semantic      SemanticConfig    `mapstructure:"semantic"`
+	Episodic      EpisodicConfig    `mapstructure:"episodic"`
+	Injection     InjectionConfig   `mapstructure:"injection"`
+	Summarization SummarizationConfig `mapstructure:"summarization"`
+	Cleanup       CleanupConfig     `mapstructure:"cleanup"`
+}
+
+// SemanticConfig 语义记忆配置
+type SemanticConfig struct {
+	MinConfidence float64 `mapstructure:"min_confidence"` // 注入 Prompt 的最低置信度，默认 0.5
+	MaxEntries    int     `mapstructure:"max_entries"`    // 每次注入最多条数，默认 10
+}
+
+// EpisodicConfig 情景记忆配置
+type EpisodicConfig struct {
+	MaxPerUser    int `mapstructure:"max_per_user"`    // 每用户最大情景记忆数，默认 100
+	RetentionDays int `mapstructure:"retention_days"`  // 低重要性情景保留天数，默认 90
+}
+
+// InjectionConfig 记忆注入配置
+type InjectionConfig struct {
+	MaxEpisodic     int `mapstructure:"max_episodic"`     // Prompt 中最多注入几条情景记忆，默认 3
+	MaxConversation int `mapstructure:"max_conversation"` // Prompt 中最多注入几轮对话，默认 10
+}
+
+// SummarizationConfig 框架原生摘要中间件配置
+type SummarizationConfig struct {
+	Enabled       bool `mapstructure:"enabled"`
+	TriggerTokens int  `mapstructure:"trigger_tokens"` // 超过此 token 数触发摘要，默认 4000
+}
+
+// CleanupConfig 清理配置
+type CleanupConfig struct {
+	IntervalHours int `mapstructure:"interval_hours"` // 清理间隔（小时），默认 6
+}
+
 // LogConfig 日志配置
 type LogConfig struct {
 	Level    string `mapstructure:"level"`
@@ -293,6 +333,32 @@ func applyEnvOverrides(cfg *Config) {
 	}
 	if cfg.FileUpload.CleanupIntervalMin == 0 {
 		cfg.FileUpload.CleanupIntervalMin = 10
+	}
+
+	// 记忆模块默认值
+	if cfg.Memory.Semantic.MinConfidence == 0 {
+		cfg.Memory.Semantic.MinConfidence = 0.5
+	}
+	if cfg.Memory.Semantic.MaxEntries == 0 {
+		cfg.Memory.Semantic.MaxEntries = 10
+	}
+	if cfg.Memory.Episodic.MaxPerUser == 0 {
+		cfg.Memory.Episodic.MaxPerUser = 100
+	}
+	if cfg.Memory.Episodic.RetentionDays == 0 {
+		cfg.Memory.Episodic.RetentionDays = 90
+	}
+	if cfg.Memory.Injection.MaxEpisodic == 0 {
+		cfg.Memory.Injection.MaxEpisodic = 3
+	}
+	if cfg.Memory.Injection.MaxConversation == 0 {
+		cfg.Memory.Injection.MaxConversation = 10
+	}
+	if cfg.Memory.Summarization.TriggerTokens == 0 {
+		cfg.Memory.Summarization.TriggerTokens = 4000
+	}
+	if cfg.Memory.Cleanup.IntervalHours == 0 {
+		cfg.Memory.Cleanup.IntervalHours = 6
 	}
 
 	// Stripe 配置

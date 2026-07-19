@@ -31,6 +31,9 @@ services:
       - ../sql/add_article_style.sql:/docker-entrypoint-initdb.d/04_add_article_style.sql:ro
       - ../sql/add_vip_payment.sql:/docker-entrypoint-initdb.d/05_add_vip_payment.sql:ro
       - ../sql/add_reference_files.sql:/docker-entrypoint-initdb.d/06_add_reference_files.sql:ro
+      - ../sql/add_checkpoint.sql:/docker-entrypoint-initdb.d/07_add_checkpoint.sql:ro
+      - ../sql/add_generation_stats.sql:/docker-entrypoint-initdb.d/08_add_generation_stats.sql:ro
+      - ../sql/07_add_memory_tables.sql:/docker-entrypoint-initdb.d/09_add_memory_tables.sql:ro
     networks:
       - app-network
     healthcheck:

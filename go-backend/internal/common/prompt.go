@@ -7,6 +7,7 @@ const Agent1TitlePrompt = `你是一位爆款文章标题专家,擅长创作吸�
 根据以下选题,生成 3-5 个爆款文章标题方案:
 选题：{topic}
 {referenceMaterialsSection}
+{memoryContext}
 
 要求:
 1. 每个方案包含主标题和副标题
@@ -41,6 +42,7 @@ const Agent2OutlinePrompt = `你是一位专业的文章策划师,擅长设计�
 副标题：{subTitle}
 {descriptionSection}
 {referenceMaterialsSection}
+{memoryContext}
 
 要求:
 1. 大纲要有清晰的逻辑结构
@@ -76,6 +78,7 @@ const Agent3ContentPrompt = `你是一位资深的内容创作者,擅长撰写�
 {referenceMaterialsFullSection}
 {outline}
 {searchResultsSection}
+{memoryContext}
 
 要求:
 1. 内容要充实,每个章节300-400字

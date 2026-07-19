@@ -57,6 +57,7 @@ func New(cfg *config.Config) (*App, error) {
 	agentLogStore := store.NewAgentLogStore(db)
 	checkpointStore := store.NewCheckpointStore(db)
 	referenceFileStore := store.NewReferenceFileStore(db)
+	memoryStore := store.NewMemoryStore(db) // [NEW] 记忆存储
 
 	// SSE 管理器
 	sseManager := common.NewSSEManager()
@@ -118,6 +119,19 @@ func New(cfg *config.Config) (*App, error) {
 	// 创建检查点服务
 	checkpointService := service.NewCheckpointService(checkpointStore, articleStore)
 
+	// [NEW] 记忆模块初始化（必须在编排器之前）
+	memoryCache := store.NewMemoryCache(redisClient)
+	memorySvc := service.NewMemoryService(memoryStore, memoryCache)
+
+	// 自动迁移记忆表
+	if err := memoryStore.AutoMigrate(); err != nil {
+		log.Printf("记忆表迁移失败（非致命）: %v", err)
+	} else {
+		log.Println("记忆表迁移完成")
+	}
+
+	log.Printf("记忆模块初始化完成, enabled=%v", cfg.Memory.Enabled)
+
 	// 创建多智能体编排器（使用 eino 框架）
 	orchestrator := agent.NewArticleAgentOrchestrator(
 		cfg,
@@ -127,9 +141,17 @@ func New(cfg *config.Config) (*App, error) {
 		imageStrategy,
 		webSearchService,
 		checkpointService,
+		memorySvc, // [NEW]
 	)
 
 	log.Printf("智能体编排器初始化完成（eino 框架），启用状态: %v", cfg.Agent.Orchestrator.Enabled)
+
+	// 创建并启动记忆清理调度器
+	if cfg.Memory.Enabled {
+		memoryCleanup := service.NewMemoryCleanupScheduler(memoryStore, &cfg.Memory)
+		go memoryCleanup.Start(context.Background())
+		log.Println("记忆清理调度器已启动")
+	}
 
 	// 文件管理服务
 	fileService := service.NewFileService(cosService, referenceFileStore, &cfg.FileUpload)
@@ -143,6 +165,7 @@ func New(cfg *config.Config) (*App, error) {
 		sseManager,
 		checkpointService,
 		fileService,
+		memorySvc, // [NEW] 记忆服务
 	)
 
 	// 创建并启动孤儿任务恢复调度器

@@ -16,6 +16,7 @@ import (
 
 	"github.com/yupi/ai-passage-creator/internal/agent/tools"
 	"github.com/yupi/ai-passage-creator/internal/common"
+	"github.com/yupi/ai-passage-creator/internal/memory"
 	aimodel "github.com/yupi/ai-passage-creator/internal/model"
 	"github.com/yupi/ai-passage-creator/internal/service"
 )
@@ -29,6 +30,7 @@ type ContentAgentWithTool struct {
 	seoTool         *tools.SEOTool
 	agentLogService *service.AgentLogService
 	sseManager      *common.SSEManager
+	memoryService   *service.MemoryService // [NEW]
 }
 
 // NewContentAgentWithTool 创建带 Tool 的正文生成 Agent
@@ -39,6 +41,7 @@ func NewContentAgentWithTool(
 	seoTool *tools.SEOTool,
 	agentLogService *service.AgentLogService,
 	sseManager *common.SSEManager,
+	memoryService *service.MemoryService, // [NEW]
 ) *ContentAgentWithTool {
 	return &ContentAgentWithTool{
 		chatModel:       chatModel,
@@ -47,6 +50,7 @@ func NewContentAgentWithTool(
 		seoTool:         seoTool,
 		agentLogService: agentLogService,
 		sseManager:      sseManager,
+		memoryService:   memoryService,
 	}
 }
 
@@ -93,6 +97,14 @@ func (a *ContentAgentWithTool) Execute(ctx context.Context, state *aimodel.Artic
 	}
 
 	// 创建 eino ADK ChatModelAgent（ReAct 模式，注册 3 个 Tool）
+	// [NEW] 构建中间件列表
+	var middlewares []adk.TypedChatModelAgentMiddleware[*schema.Message]
+	if a.memoryService != nil {
+		phaseCfg := memory.PhasePresets["PHASE3_CONTENT"]
+		memMiddleware := memory.NewMemoryMiddleware(a.memoryService, a.chatModel, phaseCfg)
+		middlewares = append(middlewares, memMiddleware)
+	}
+
 	agent, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
 		Model:       a.chatModel,
 		Instruction: instruction,
@@ -105,7 +117,8 @@ func (a *ContentAgentWithTool) Execute(ctx context.Context, state *aimodel.Artic
 				},
 			},
 		},
-		MaxIterations: 5, // 最多 5 轮 ReAct（3 个 Tool 允许更多轮次）
+		MaxIterations: 5,
+		Handlers:     middlewares, // [NEW]
 	})
 	if err != nil {
 		agentLog.Status = "FAILED"
@@ -119,7 +132,14 @@ func (a *ContentAgentWithTool) Execute(ctx context.Context, state *aimodel.Artic
 		Agent:           agent,
 		EnableStreaming: true,
 	})
-	iter := runner.Query(ctx, userMessage)
+	// [NEW] 传入 Session Values 供 MemoryMiddleware 使用
+	iter := runner.Query(ctx, userMessage,
+		adk.WithSessionValues(map[string]any{
+			"user_id": state.UserID,
+			"task_id": state.TaskID,
+			"phase":   "PHASE3_CONTENT",
+		}),
+	)
 
 	// 消费流式事件
 	var fullContent strings.Builder

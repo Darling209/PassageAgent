@@ -114,6 +114,16 @@ func (s *StatisticsService) GetStatistics() (*model.StatisticsVO, error) {
 	return statistics, nil
 }
 
+// InvalidateCache 缓存失效（任务完成/支付/签到等数据变更后调用；Redis 异常仅记录不阻塞）
+func (s *StatisticsService) InvalidateCache() {
+	if s.redisClient == nil {
+		return
+	}
+	if err := s.redisClient.Del(context.Background(), StatisticsCacheKey).Err(); err != nil {
+		log.Printf("统计数据缓存失效失败（非致命）: %v", err)
+	}
+}
+
 // countArticlesByDateRange 统计指定时间范围内的文章数量
 func (s *StatisticsService) countArticlesByDateRange(start, end time.Time) int64 {
 	var count int64

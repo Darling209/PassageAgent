@@ -1,25 +1,39 @@
 package service
 
 import (
+	"fmt"
 	"log"
 	"time"
 
 	"github.com/yupi/ai-passage-creator/internal/common"
 	"github.com/yupi/ai-passage-creator/internal/model"
+	"github.com/yupi/ai-passage-creator/internal/mq"
 	"github.com/yupi/ai-passage-creator/internal/store"
 	"gorm.io/gorm"
 )
 
 // CheckInService 签到服务
 type CheckInService struct {
-	db           *gorm.DB
-	userStore    *store.UserStore
-	checkInStore *store.CheckInStore
+	db              *gorm.DB
+	userStore       *store.UserStore
+	checkInStore    *store.CheckInStore
+	eventSink       mq.EventSink // [MQ] 事件出口（nil = 不发布事件）
+	statsInvalidate func()       // [MQ] 统计缓存失效函数（nil = 跳过）
 }
 
 // NewCheckInService 创建签到服务
 func NewCheckInService(db *gorm.DB, userStore *store.UserStore, checkInStore *store.CheckInStore) *CheckInService {
 	return &CheckInService{db: db, userStore: userStore, checkInStore: checkInStore}
+}
+
+// SetEventSink [MQ] 注入事件出口（app.go 装配；nil 表示不发布事件）
+func (s *CheckInService) SetEventSink(sink mq.EventSink) {
+	s.eventSink = sink
+}
+
+// SetStatsInvalidator [MQ] 注入统计缓存失效函数（签到成功后调用；nil 则跳过）
+func (s *CheckInService) SetStatsInvalidator(f func()) {
+	s.statsInvalidate = f
 }
 
 // CheckIn 每日签到：插入签到记录 + 配额 +1，事务保证原子性
@@ -55,6 +69,21 @@ func (s *CheckInService) CheckIn(user *model.User) (*model.CheckInVO, error) {
 	fresh, err := s.userStore.GetByID(user.ID)
 	if err != nil || fresh == nil {
 		return nil, common.ErrSystem
+	}
+
+	// [MQ] 事务提交后发布签到事件（通知中心）
+	// eventId 以 用户+日期 为幂等键：同一天重复触发不会产生重复通知
+	if s.eventSink != nil {
+		ev := mq.NewEventMessage(fmt.Sprintf("checkin:%d:%s", user.ID, today), mq.EventCheckinCreated, user.ID)
+		ev.Payload = map[string]interface{}{"date": today, "quota": fresh.Quota}
+		if err := s.eventSink.Publish(ev); err != nil {
+			log.Printf("[MQ] 签到事件发布失败, eventId=%s, err=%v", ev.EventID, err)
+		}
+	}
+
+	// 签到成功 → 配额使用情况变化，失效统计缓存
+	if s.statsInvalidate != nil {
+		s.statsInvalidate()
 	}
 
 	log.Printf("签到成功, userId=%d, date=%s, quota=%d", user.ID, today, fresh.Quota)

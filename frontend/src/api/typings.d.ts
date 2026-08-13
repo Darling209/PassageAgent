@@ -424,4 +424,36 @@ declare namespace API {
     data?: CheckInVO
     message?: string
   }
+
+  // ==== 手写补充（站内通知中心，后端 swagger 同步后可由 openapi2ts 覆盖） ====
+  type NotificationVO = {
+    id?: number
+    type?: string
+    title?: string
+    content?: string
+    isRead?: number // 后端 TINYINT：0 未读 / 1 已读
+    taskId?: string
+    createTime?: string
+  }
+
+  type PageNotificationVO = {
+    total?: number
+    records?: NotificationVO[]
+    pageNum?: number
+    pageSize?: number
+  }
+
+  type BaseResponsePageNotificationVO = {
+    code?: number
+    data?: PageNotificationVO
+    message?: string
+  }
+
+  type BaseResponseNotificationCount = {
+    code?: number
+    data?: {
+      count?: number
+    }
+    message?: string
+  }
 }

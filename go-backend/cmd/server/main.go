@@ -1,9 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	swaggerFiles "github.com/swaggo/files"
@@ -31,7 +36,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("init app: %v", err)
 	}
-	defer application.Close()
 
 	// 创建路由器
 	r := gin.Default()
@@ -108,6 +112,19 @@ func main() {
 			checkIn.GET("/status", application.CheckInHandler.GetStatus)
 		}
 
+		// 站内通知路由（需要登录，复用 userAuth）[MQ]
+		notification := api.Group("/notification")
+		notification.Use(userAuth)
+		{
+			notification.GET("/list", application.NotificationHandler.List)
+			notification.GET("/unread-count", application.NotificationHandler.UnreadCount)
+			notification.POST("/read", application.NotificationHandler.MarkRead)
+			notification.POST("/read-all", application.NotificationHandler.MarkAllRead)
+		}
+
+		// WebSocket 实时通知（session 鉴权在 handler 内完成，不挂 userAuth）[MQ]
+		api.GET("/ws/notify", application.NotificationHandler.WSNotify)
+
 		// 文件路由（需要登录）
 		file := api.Group("/file")
 		file.Use(userAuth)
@@ -140,10 +157,36 @@ func main() {
 		}
 	}
 
-	// 启动服务器
+	// 启动服务器（http.Server 支持优雅关闭：停止接新请求 → 等待存量连接 → 释放资源）
 	addr := fmt.Sprintf(":%d", cfg.Server.Port)
-	log.Printf("server starting at http://localhost%s%s", addr, cfg.Server.ContextPath)
-	if err := r.Run(addr); err != nil {
-		log.Fatalf("start server: %v", err)
+	srv := &http.Server{
+		Addr:    addr,
+		Handler: r,
 	}
+	go func() {
+		log.Printf("server starting at http://localhost%s%s", addr, cfg.Server.ContextPath)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("start server: %v", err)
+		}
+	}()
+
+	// 等待中断信号（Ctrl+C / kill），优雅关闭
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
+	log.Println("收到退出信号，开始优雅关闭...")
+
+	// 1. 关闭 HTTP（含 SSE/WS 存量连接，最长 30s）
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer shutdownCancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("HTTP 服务关闭异常: %v", err)
+	}
+	log.Println("HTTP 服务已关闭")
+
+	// 2. 停止 MQ 消费者并等待 in-flight（30s 超时），关闭 MQ/WS/DB/Redis
+	if err := application.Close(); err != nil {
+		log.Printf("资源关闭异常: %v", err)
+	}
+	log.Println("资源已释放，进程退出")
 }

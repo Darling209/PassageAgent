@@ -11,16 +11,29 @@ import (
 	"github.com/yupi/ai-passage-creator/internal/common"
 	"github.com/yupi/ai-passage-creator/internal/config"
 	"github.com/yupi/ai-passage-creator/internal/model"
+	"github.com/yupi/ai-passage-creator/internal/mq"
 	"github.com/yupi/ai-passage-creator/internal/store"
 	"gorm.io/gorm"
 )
 
 // PaymentService 支付服务
 type PaymentService struct {
-	config       *config.StripeConfig
-	userStore    *store.UserStore
-	paymentStore *store.PaymentStore
-	db           *gorm.DB
+	config          *config.StripeConfig
+	userStore       *store.UserStore
+	paymentStore    *store.PaymentStore
+	db              *gorm.DB
+	eventSink       mq.EventSink // [MQ] 事件出口（nil = 不发布事件）
+	statsInvalidate func()       // [MQ] 统计缓存失效函数（nil = 跳过）
+}
+
+// SetEventSink [MQ] 注入事件出口（app.go 装配；nil 表示不发布事件）
+func (s *PaymentService) SetEventSink(sink mq.EventSink) {
+	s.eventSink = sink
+}
+
+// SetStatsInvalidator [MQ] 注入统计缓存失效函数（支付成功后调用；nil 则跳过）
+func (s *PaymentService) SetStatsInvalidator(f func()) {
+	s.statsInvalidate = f
 }
 
 // NewPaymentService 创建支付服务
@@ -90,7 +103,7 @@ func (s *PaymentService) HandlePaymentSuccess(sess *stripe.CheckoutSession) erro
 	}
 
 	// 使用事务确保一致性
-	return s.db.Transaction(func(tx *gorm.DB) error {
+	err = s.db.Transaction(func(tx *gorm.DB) error {
 		// 更新支付状态
 		if err := s.paymentStore.UpdateStatus(record.ID, string(common.PaymentStatusSucceeded), paymentIntentID); err != nil {
 			return err
@@ -105,6 +118,25 @@ func (s *PaymentService) HandlePaymentSuccess(sess *stripe.CheckoutSession) erro
 		log.Printf("支付成功，用户已升级为 VIP, userId=%d, sessionId=%s", userID, sessionID)
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+
+	// [MQ] 事务提交后发布支付成功事件（通知中心）
+	// eventId 以 sessionID 为幂等键：Stripe 重复回调/并发投递不会产生重复通知
+	if s.eventSink != nil {
+		ev := mq.NewEventMessage(fmt.Sprintf("payment:%s", sessionID), mq.EventPaymentSucceeded, record.UserID)
+		ev.Payload = map[string]interface{}{"sessionId": sessionID}
+		if err := s.eventSink.Publish(ev); err != nil {
+			log.Printf("[MQ] 支付成功事件发布失败, eventId=%s, err=%v", ev.EventID, err)
+		}
+	}
+
+	// 支付成功 → VIP 用户数变化，失效统计缓存
+	if s.statsInvalidate != nil {
+		s.statsInvalidate()
+	}
+	return nil
 }
 
 // HandleRefund 处理退款

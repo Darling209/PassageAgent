@@ -26,6 +26,13 @@
       <!-- 右侧：用户操作区域 -->
       <div class="header-right">
         <div v-if="loginUserStore.loginUser.id" class="user-dropdown">
+          <!-- 通知铃铛（未读红点 + 通知抽屉） -->
+          <a-badge :count="notificationStore.unreadCount" :overflow-count="99" :offset="[4, -4]">
+            <a-button class="notification-btn" @click="notificationStore.openDrawer()">
+              <BellOutlined />
+            </a-button>
+          </a-badge>
+
           <!-- 签到入口（普通用户专属，VIP 无限配额无需签到） -->
           <a-button
             v-if="!isVip"
@@ -77,6 +84,8 @@
 
     <!-- 签到弹窗（全局共享，创建页等入口也打开同一个弹窗） -->
     <CheckInModal />
+    <!-- 通知抽屉（顶栏铃铛打开） -->
+    <NotificationDrawer />
   </a-layout-header>
 </template>
 
@@ -86,7 +95,9 @@ import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import { useLoginUserStore } from '@/stores/loginUser.ts'
 import { useCheckInStore } from '@/stores/checkIn.ts'
+import { useNotificationStore } from '@/stores/notification.ts'
 import CheckInModal from '@/components/CheckInModal.vue'
+import NotificationDrawer from '@/components/NotificationDrawer.vue'
 import { userLogout } from '@/api/userController.ts'
 import {
   LogoutOutlined,
@@ -96,12 +107,14 @@ import {
   SettingOutlined,
   CrownOutlined,
   BarChartOutlined,
-  CalendarOutlined
+  CalendarOutlined,
+  BellOutlined
 } from '@ant-design/icons-vue'
 import { isVip as checkIsVip } from '@/utils/permission'
 
 const loginUserStore = useLoginUserStore()
 const checkInStore = useCheckInStore()
+const notificationStore = useNotificationStore()
 const router = useRouter()
 // 当前选中菜单
 const selectedKeys = ref<string[]>(['/'])
@@ -119,6 +132,21 @@ watch(
   (id) => {
     if (id && !isVip.value) {
       checkInStore.fetchStatus()
+    }
+  },
+  { immediate: true }
+)
+
+// 登录态就绪后连接通知 WS 并拉取未读数；登出断开连接并清空（同样需 watch 而非 onMounted）
+watch(
+  () => loginUserStore.loginUser.id,
+  (id) => {
+    if (id) {
+      notificationStore.connect()
+      notificationStore.fetchUnread()
+    } else {
+      notificationStore.disconnect()
+      notificationStore.reset()
     }
   },
   { immediate: true }
@@ -321,6 +349,27 @@ const doLogout = async () => {
 
   .anticon {
     font-size: 13px;
+  }
+}
+
+.notification-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  border-radius: var(--radius-md);
+  font-size: 16px;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: var(--color-text);
+  transition: all var(--transition-fast);
+
+  &:hover {
+    background: rgba(34, 197, 94, 0.08);
+    color: var(--color-primary-dark);
   }
 }
 

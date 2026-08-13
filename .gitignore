@@ -43,6 +43,7 @@ frontend/dist/
 frontend/.nuxt/
 frontend/.output/
 frontend/.cache/
+frontend/.vite/
 
 # Log files
 *.log

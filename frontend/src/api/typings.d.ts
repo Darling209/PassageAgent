@@ -411,4 +411,17 @@ declare namespace API {
     userRole?: string
     createTime?: string
   }
+
+  // ==== 手写补充（签到功能，后端 swagger 同步后可由 openapi2ts 覆盖） ====
+  type CheckInVO = {
+    checkedIn?: boolean
+    checkInDate?: string
+    quota?: number
+  }
+
+  type BaseResponseCheckInVO = {
+    code?: number
+    data?: CheckInVO
+    message?: string
+  }
 }

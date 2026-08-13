@@ -248,7 +248,7 @@ func (s *StatisticsService) countVipUsers() int64 {
 
 // calculateQuotaUsed 计算配额使用量
 func (s *StatisticsService) calculateQuotaUsed() int64 {
-	// 配额使用量 = (普通用户数 * 初始配额) - 当前剩余配额总和
+	// 配额使用量 = (普通用户数 * 初始配额 + 签到发放配额) - 当前剩余配额总和
 	var users []model.User
 	err := s.db.Model(&model.User{}).
 		Select("quota").
@@ -269,7 +269,13 @@ func (s *StatisticsService) calculateQuotaUsed() int64 {
 		remainingQuota += int64(user.Quota)
 	}
 
-	totalQuota := normalUserCount * common.DefaultQuota
+	// 签到发放总数（每条签到记录 = +1 配额）
+	var checkInCount int64
+	if err := s.db.Model(&model.CheckInRecord{}).Count(&checkInCount).Error; err != nil {
+		log.Printf("统计签到记录数失败: %v", err)
+	}
+
+	totalQuota := normalUserCount*common.DefaultQuota + checkInCount
 	used := totalQuota - remainingQuota
 
 	if used < 0 {

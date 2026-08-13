@@ -189,6 +189,9 @@
               <div v-if="!hasQuota" class="quota-warning">
                 <WarningOutlined />
                 <span>配额已用完，无法创建文章</span>
+                <a-button type="link" size="small" class="quota-checkin-btn" @click="checkInStore.openModal()">
+                  去签到
+                </a-button>
               </div>
             </div>
           </div>
@@ -375,7 +378,7 @@
             </div>
             <div class="quota-label">剩余可用</div>
             <a-progress
-              :percent="(quota / 5) * 100"
+              :percent="quotaPercent"
               :show-info="false"
               :stroke-color="quota <= 1 ? '#ff4d4f' : '#22C55E'"
               size="small"
@@ -677,6 +680,8 @@ import {
 import { createArticle, createArticleWithFiles, confirmTitle, confirmOutline } from '@/api/articleController'
 import { connectSSE, closeSSE, type SSEMessage } from '@/utils/sse'
 import { isAdmin as checkIsAdmin, isVip as checkIsVip, hasQuota as checkHasQuota } from '@/utils/permission'
+import { useCheckInStore } from '@/stores/checkIn.ts'
+import { DEFAULT_QUOTA } from '@/constants/user'
 import { marked } from 'marked'
 import TitleSelectingStage from './components/TitleSelectingStage.vue'
 import OutlineEditingStage from './components/OutlineEditingStage.vue'
@@ -697,12 +702,15 @@ import type { UploadChangeParam, UploadFile } from 'ant-design-vue'
 const router = useRouter()
 const route = useRoute()
 const loginUserStore = useLoginUserStore()
+const checkInStore = useCheckInStore()
 
 // 配额相关计算属性
 const isAdmin = computed(() => checkIsAdmin(loginUserStore.loginUser))
 const isVip = computed(() => checkIsVip(loginUserStore.loginUser))
 const quota = computed(() => loginUserStore.loginUser.quota ?? 0)
 const hasQuota = computed(() => checkHasQuota(loginUserStore.loginUser))
+// 进度条百分比（签到后 quota 可能超过默认值 5，封顶 100% 防溢出）
+const quotaPercent = computed(() => Math.min((quota.value / DEFAULT_QUOTA) * 100, 100))
 
 // 智能体步骤（升级：章节并行模式）
 const agentSteps = [
@@ -971,7 +979,8 @@ const startCreate = async () => {
   }
 
   if (!hasQuota.value) {
-    message.error('配额不足，无法创建文章')
+    message.warning('配额不足，请先签到')
+    checkInStore.openModal()
     return
   }
 
@@ -1004,6 +1013,15 @@ const startCreate = async () => {
       }
 
       const res = await createArticleWithFiles(formData)
+      // 拦截后端业务错误（如 50001 配额不足），避免落入 catch 的通用文案
+      if (res.data.code !== 0) {
+        message.error(res.data.message || '创建文章失败')
+        if ((res.data.message || '').includes('配额')) {
+          checkInStore.openModal()
+        }
+        isCreating.value = false
+        return
+      }
       newTaskId = res.data.data
       addLog('参考文件上传完成', 'success')
     } else {
@@ -1013,6 +1031,15 @@ const startCreate = async () => {
         style: selectedStyle.value || undefined,
         enabledImageMethods: selectedImageMethods.value.length > 0 ? selectedImageMethods.value : undefined
       })
+      // 拦截后端业务错误（如 50001 配额不足），避免落入 catch 的通用文案
+      if (res.data.code !== 0) {
+        message.error(res.data.message || '创建文章失败')
+        if ((res.data.message || '').includes('配额')) {
+          checkInStore.openModal()
+        }
+        isCreating.value = false
+        return
+      }
       newTaskId = res.data.data
     }
 
@@ -1654,6 +1681,19 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-md);
   color: #ff4d4f;
   font-size: 13px;
+}
+
+/* 警告区"去签到"链接（跟随警告配色） */
+.quota-checkin-btn {
+  padding: 0;
+  height: auto;
+  color: #ff4d4f;
+  font-weight: 600;
+  text-decoration: underline;
+}
+
+.quota-checkin-btn:hover {
+  color: #ff7875;
 }
 
 /* 文章风格选择 */

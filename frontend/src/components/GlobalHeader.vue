@@ -26,6 +26,17 @@
       <!-- 右侧：用户操作区域 -->
       <div class="header-right">
         <div v-if="loginUserStore.loginUser.id" class="user-dropdown">
+          <!-- 签到入口（普通用户专属，VIP 无限配额无需签到） -->
+          <a-button
+            v-if="!isVip"
+            class="checkin-btn"
+            :disabled="checkInStore.checkedInToday"
+            @click="handleOpenCheckIn"
+          >
+            <CalendarOutlined />
+            <span>{{ checkInStore.checkedInToday ? '今日已签到' : '每日签到' }}</span>
+          </a-button>
+
           <!-- VIP 标识 -->
           <RouterLink v-if="!isVip" to="/vip" class="upgrade-vip-btn">
             <CrownOutlined />
@@ -63,14 +74,19 @@
         </div>
       </div>
     </div>
+
+    <!-- 签到弹窗（全局共享，创建页等入口也打开同一个弹窗） -->
+    <CheckInModal />
   </a-layout-header>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, h } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import { useLoginUserStore } from '@/stores/loginUser.ts'
+import { useCheckInStore } from '@/stores/checkIn.ts'
+import CheckInModal from '@/components/CheckInModal.vue'
 import { userLogout } from '@/api/userController.ts'
 import {
   LogoutOutlined,
@@ -79,11 +95,13 @@ import {
   UnorderedListOutlined,
   SettingOutlined,
   CrownOutlined,
-  BarChartOutlined
+  BarChartOutlined,
+  CalendarOutlined
 } from '@ant-design/icons-vue'
 import { isVip as checkIsVip } from '@/utils/permission'
 
 const loginUserStore = useLoginUserStore()
+const checkInStore = useCheckInStore()
 const router = useRouter()
 // 当前选中菜单
 const selectedKeys = ref<string[]>(['/'])
@@ -94,6 +112,27 @@ router.afterEach((to) => {
 
 // 判断是否为 VIP（管理员也视为 VIP）
 const isVip = computed(() => checkIsVip(loginUserStore.loginUser))
+
+// 登录态就绪后获取今日签到状态（路由守卫首次拉取登录态是异步的，需 watch 而非 onMounted）
+watch(
+  () => loginUserStore.loginUser.id,
+  (id) => {
+    if (id && !isVip.value) {
+      checkInStore.fetchStatus()
+    }
+  },
+  { immediate: true }
+)
+
+// 打开签到弹窗
+const handleOpenCheckIn = () => {
+  if (!loginUserStore.loginUser.id) {
+    message.warning('请先登录')
+    router.push('/user/login')
+    return
+  }
+  checkInStore.openModal()
+}
 
 // 菜单配置项
 const originItems = [
@@ -278,6 +317,37 @@ const doLogout = async () => {
   &:hover {
     background: rgba(34, 197, 94, 0.08);
     color: var(--color-primary-dark);
+  }
+
+  .anticon {
+    font-size: 13px;
+  }
+}
+
+.checkin-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: auto;
+  padding: 6px 14px;
+  border-radius: var(--radius-md);
+  font-size: 13px;
+  font-weight: 500;
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  color: var(--color-primary);
+  transition: all var(--transition-fast);
+
+  &:hover {
+    background: rgba(34, 197, 94, 0.08);
+    color: var(--color-primary-dark);
+  }
+
+  &.ant-btn:disabled {
+    color: var(--color-text-secondary);
+    background: transparent;
+    cursor: not-allowed;
   }
 
   .anticon {

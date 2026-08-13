@@ -31,6 +31,7 @@ type App struct {
 	PaymentHandler    *handler.PaymentHandler
 	WebhookHandler    *handler.WebhookHandler
 	StatisticsHandler *handler.StatisticsHandler
+	CheckInHandler    *handler.CheckInHandler
 
 	// Services (用于中间件)
 	UserService *service.UserService
@@ -58,6 +59,14 @@ func New(cfg *config.Config) (*App, error) {
 	checkpointStore := store.NewCheckpointStore(db)
 	referenceFileStore := store.NewReferenceFileStore(db)
 	memoryStore := store.NewMemoryStore(db) // [NEW] 记忆存储
+	checkInStore := store.NewCheckInStore(db) // [NEW] 签到记录存储
+
+	// 自动迁移签到表
+	if err := checkInStore.AutoMigrate(); err != nil {
+		log.Printf("签到表迁移失败（非致命）: %v", err)
+	} else {
+		log.Println("签到表迁移完成")
+	}
 
 	// SSE 管理器
 	sseManager := common.NewSSEManager()
@@ -65,6 +74,7 @@ func New(cfg *config.Config) (*App, error) {
 	// 服务层
 	userService := service.NewUserService(userStore)
 	quotaService := service.NewQuotaService(userStore)
+	checkInService := service.NewCheckInService(db, userStore, checkInStore) // [NEW] 签到服务
 	agentLogService := service.NewAgentLogService(agentLogStore)
 	statisticsService := service.NewStatisticsService(db, userStore, articleStore, redisClient)
 
@@ -190,6 +200,7 @@ func New(cfg *config.Config) (*App, error) {
 	paymentHandler := handler.NewPaymentHandler(paymentService)
 	webhookHandler := handler.NewWebhookHandler(paymentService)
 	statisticsHandler := handler.NewStatisticsHandler(statisticsService)
+	checkInHandler := handler.NewCheckInHandler(checkInService) // [NEW] 签到控制器
 
 	return &App{
 		Config:            cfg,
@@ -202,6 +213,7 @@ func New(cfg *config.Config) (*App, error) {
 		PaymentHandler:    paymentHandler,
 		WebhookHandler:    webhookHandler,
 		StatisticsHandler: statisticsHandler,
+		CheckInHandler:    checkInHandler,
 		UserService:       userService,
 	}, nil
 }

@@ -67,7 +67,7 @@ func (s *QuotaService) CheckAndConsumeQuota(user *model.User) error {
 
 	if affectedRows == 0 {
 		// 影响行数为0，说明配额不足（已被其他请求消耗）
-		return common.ErrOperation.WithMessage("配额不足，无法创建文章")
+		return common.ErrOperation.WithMessage("配额不足，请签到或升级 VIP 后继续创作")
 	}
 
 	log.Printf("用户配额检查并消耗成功, userId=%d", user.ID)

@@ -100,6 +100,14 @@ func main() {
 			article.POST("/save-chapter", userAuth, application.ArticleHandler.SaveChapterContent)
 		}
 
+		// 签到路由（需要登录，复用 userAuth）
+		checkIn := api.Group("/check-in")
+		checkIn.Use(userAuth)
+		{
+			checkIn.POST("", application.CheckInHandler.CheckIn)
+			checkIn.GET("/status", application.CheckInHandler.GetStatus)
+		}
+
 		// 文件路由（需要登录）
 		file := api.Group("/file")
 		file.Use(userAuth)

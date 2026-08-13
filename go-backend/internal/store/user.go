@@ -136,6 +136,13 @@ func (s *UserStore) DecrementQuota(userID int64) (int64, error) {
 	return result.RowsAffected, result.Error
 }
 
+// IncrementQuota 原子增加用户配额（签到奖励）
+// 必须传入 tx：由调用方（服务层事务）控制，保证与签到记录写入同事务
+func (s *UserStore) IncrementQuota(tx *gorm.DB, userID int64) error {
+	return tx.Model(&model.User{}).Where("id = ?", userID).
+		UpdateColumn("quota", gorm.Expr("quota + 1")).Error
+}
+
 // UpgradeToVIP 升级用户为 VIP
 func (s *UserStore) UpgradeToVIP(userID int64) error {
 	now := time.Now()

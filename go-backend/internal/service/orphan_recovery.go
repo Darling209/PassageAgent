@@ -5,6 +5,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/yupi/ai-passage-creator/internal/store"
 )
 
@@ -13,6 +14,7 @@ import (
 type OrphanRecoveryScheduler struct {
 	checkpointStore *store.CheckpointStore
 	articleSvc      *ArticleService
+	redisClient     *redis.Client // [MQ] 全局扫描锁（nil = 不加锁，单实例场景）
 
 	// 配置
 	checkInterval time.Duration // 扫描间隔，默认 5 分钟
@@ -33,6 +35,25 @@ func NewOrphanRecoveryScheduler(
 		orphanTimeout:   10 * time.Minute,
 		stopCh:          make(chan struct{}),
 	}
+}
+
+// SetRedisClient [MQ] 注入 Redis 客户端（多实例扫描互斥锁；nil 则不加锁）
+func (s *OrphanRecoveryScheduler) SetRedisClient(c *redis.Client) {
+	s.redisClient = c
+}
+
+// tryAcquireScanLock 获取全局扫描锁，防止多实例同时扫描恢复同一批任务
+// Redis 未注入或异常时放行（单实例/降级场景），宁可重复扫描也不阻塞恢复
+func (s *OrphanRecoveryScheduler) tryAcquireScanLock() bool {
+	if s.redisClient == nil {
+		return true
+	}
+	ok, err := s.redisClient.SetNX(context.Background(), "mq:orphan:scan", 1, 5*time.Minute).Result()
+	if err != nil {
+		log.Printf("孤儿恢复扫描锁获取失败（Redis 异常，直接放行）: %v", err)
+		return true
+	}
+	return ok
 }
 
 // Start 启动定时扫描（非阻塞，在 goroutine 中运行）
@@ -60,6 +81,10 @@ func (s *OrphanRecoveryScheduler) Start(ctx context.Context) {
 // ScanNow 服务启动时全量恢复（不加时间过滤）
 // 重启后所有 PROCESSING 任务都是孤儿（goroutine 已随进程死亡），无需等超时
 func (s *OrphanRecoveryScheduler) ScanNow() {
+	if !s.tryAcquireScanLock() {
+		log.Println("其他实例正在执行孤儿恢复扫描，跳过本次启动扫描")
+		return
+	}
 	log.Println("服务启动：全量扫描所有 PROCESSING 任务（不限时间）...")
 
 	taskIDs, err := s.checkpointStore.FindAllProcessingTaskIDs()
@@ -92,6 +117,10 @@ func (s *OrphanRecoveryScheduler) Stop() {
 
 // scanAndRecover 扫描孤儿任务并触发恢复
 func (s *OrphanRecoveryScheduler) scanAndRecover() {
+	if !s.tryAcquireScanLock() {
+		log.Println("其他实例正在执行孤儿恢复扫描，跳过本次")
+		return
+	}
 	since := time.Now().Add(-s.orphanTimeout)
 
 	taskIDs, err := s.checkpointStore.FindOrphanTaskIDs(since)

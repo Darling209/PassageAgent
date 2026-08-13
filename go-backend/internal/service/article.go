@@ -13,9 +13,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
 	"github.com/yupi/ai-passage-creator/internal/common"
 	"github.com/yupi/ai-passage-creator/internal/config"
 	"github.com/yupi/ai-passage-creator/internal/model"
+	"github.com/yupi/ai-passage-creator/internal/mq"
 	"github.com/yupi/ai-passage-creator/internal/store"
 	"gorm.io/gorm"
 )
@@ -31,6 +33,10 @@ type ArticleService struct {
 	checkpointSvc *CheckpointService    // 检查点服务
 	fileService   *FileService          // 文件管理服务
 	memorySvc     *MemoryService        // [NEW] 记忆服务
+	taskPublisher *mq.Publisher         // [MQ] 任务队列发布器（nil = MQ 不可用，降级裸 goroutine）
+	eventSink     mq.EventSink          // [MQ] 事件出口（MQ 或直连通知服务，nil = 不发布）
+	redisClient   *redis.Client         // [MQ] 恢复锁用（nil = 不加锁，单实例场景）
+	statsInvalidate func()              // [MQ] 统计缓存失效函数（任务终态后调用；nil = 跳过）
 }
 
 // AgentOrchestrator 智能体编排器接口（用于依赖注入）
@@ -64,6 +70,114 @@ func NewArticleService(
 		checkpointSvc: checkpointSvc,
 		fileService:   fileService,
 		memorySvc:     memorySvc,
+	}
+}
+
+// SetTaskPublisher [MQ] 注入任务队列发布器（app.go 装配；nil 表示 MQ 不可用）
+func (s *ArticleService) SetTaskPublisher(p *mq.Publisher) {
+	s.taskPublisher = p
+}
+
+// SetEventSink [MQ] 注入事件出口（app.go 装配；nil 表示不发布事件）
+func (s *ArticleService) SetEventSink(sink mq.EventSink) {
+	s.eventSink = sink
+}
+
+// SetRedisClient [MQ] 注入 Redis 客户端（用于恢复任务分布式锁；nil 则不加锁）
+func (s *ArticleService) SetRedisClient(c *redis.Client) {
+	s.redisClient = c
+}
+
+// SetStatsInvalidator [MQ] 注入统计缓存失效函数（任务终态后调用；nil 则跳过）
+func (s *ArticleService) SetStatsInvalidator(f func()) {
+	s.statsInvalidate = f
+}
+
+// dispatchTask [MQ] 投递任务：MQ 可用走队列，不可用降级为裸 goroutine 直接执行
+func (s *ArticleService) dispatchTask(msg *mq.TaskMessage) {
+	if s.taskPublisher != nil {
+		if err := s.taskPublisher.PublishTask(msg); err != nil {
+			log.Printf("[MQ] 任务投递失败，降级为直接执行, taskId=%s, type=%s, err=%v", msg.TaskID, msg.TaskType, err)
+			go s.executeTask(msg)
+		}
+		return
+	}
+	go s.executeTask(msg)
+}
+
+// executeTask [MQ] 统一执行入口（消费者 handler 与降级路径共用，避免逻辑重复）
+func (s *ArticleService) executeTask(msg *mq.TaskMessage) {
+	switch msg.TaskType {
+	case mq.TaskPhase1:
+		s.ExecutePhase1Async(msg.TaskID, msg.Topic, msg.Style, msg.ReferenceMaterials)
+	case mq.TaskPhase2:
+		s.ExecutePhase2Async(msg.TaskID)
+	case mq.TaskPhase3:
+		s.ExecutePhase3Async(msg.TaskID, msg.SupplementInfo, msg.EpisodeToArchive)
+	case mq.TaskRegenChapter:
+		s.regenerateChapterAsync(msg.TaskID, msg.SectionIndex, msg.SupplementInfo)
+	case mq.TaskRegenFull:
+		s.ExecutePhase3Async(msg.TaskID, msg.SupplementInfo, msg.EpisodeToArchive)
+	default:
+		log.Printf("[MQ] 未知任务类型: %s, taskId=%s", msg.TaskType, msg.TaskID)
+	}
+}
+
+// TaskHandler [MQ] 返回任务消息处理器（供 TaskConsumer 注入，与降级路径共用 executeTask）
+func (s *ArticleService) TaskHandler() func(*mq.TaskMessage) error {
+	return func(msg *mq.TaskMessage) error {
+		s.executeTask(msg)
+		return nil
+	}
+}
+
+// updateStatus [MQ] 更新任务状态；终态（COMPLETED/FAILED）时发布事件到事件总线
+// 中间态（PROCESSING 等）不发布事件——进度已由 SSE 实时推送
+func (s *ArticleService) updateStatus(taskID string, status string, errMsg *string) {
+	_ = s.store.UpdateStatus(taskID, status, errMsg)
+
+	var eventType string
+	switch status {
+	case model.StatusCompleted:
+		eventType = mq.EventTaskCompleted
+	case model.StatusFailed:
+		eventType = mq.EventTaskFailed
+	default:
+		return
+	}
+
+	// 查询文章补充事件上下文（userId 用于通知路由、title 用于通知文案）
+	article, err := s.store.GetByTaskID(taskID)
+	if err != nil {
+		log.Printf("[MQ] 事件发布前查询文章失败, taskId=%s, err=%v", taskID, err)
+		return
+	}
+	ev := mq.NewEventMessage(uuid.NewString(), eventType, article.UserID)
+	ev.TaskID = taskID
+	// 通知文案标题：优先主标题，未生成时回退选题
+	title := article.Topic
+	if article.MainTitle != nil && *article.MainTitle != "" {
+		title = *article.MainTitle
+	}
+	ev.Payload = map[string]interface{}{
+		"title": title,
+		"error": errMsg,
+	}
+	s.publishEvent(ev)
+
+	// 任务终态 → 统计数据变化（今日/本周/成功率等），失效统计缓存
+	if s.statsInvalidate != nil {
+		s.statsInvalidate()
+	}
+}
+
+// publishEvent [MQ] 发布事件（eventSink 为 nil 时不发布；失败仅告警不影响主流程）
+func (s *ArticleService) publishEvent(ev *mq.EventMessage) {
+	if s.eventSink == nil {
+		return
+	}
+	if err := s.eventSink.Publish(ev); err != nil {
+		log.Printf("[MQ] 事件发布失败, eventId=%s, type=%s, err=%v", ev.EventID, ev.Type, err)
 	}
 }
 
@@ -113,8 +227,13 @@ func (s *ArticleService) Create(user *model.User, req *model.CreateArticleReques
 		return "", common.ErrOperation
 	}
 
-	// 异步执行阶段1：生成标题方案
-	go s.ExecutePhase1Async(taskID, req.Topic, req.Style, nil)
+	// 异步执行阶段1：生成标题方案（经 MQ 任务队列，不可用时降级直接执行）
+	s.dispatchTask(&mq.TaskMessage{
+		TaskID:   taskID,
+		TaskType: mq.TaskPhase1,
+		Topic:    req.Topic,
+		Style:    req.Style,
+	})
 
 	log.Printf("文章任务已创建, taskId=%s, userId=%d, style=%s", taskID, user.ID, req.Style)
 	return taskID, nil
@@ -179,8 +298,14 @@ func (s *ArticleService) CreateWithFiles(
 		return "", common.ErrOperation
 	}
 
-	// 异步执行阶段1：生成标题方案（带参考素材）
-	go s.ExecutePhase1Async(taskID, topic, style, referenceMaterials)
+	// 异步执行阶段1：生成标题方案（带参考素材，经 MQ 任务队列）
+	s.dispatchTask(&mq.TaskMessage{
+		TaskID:             taskID,
+		TaskType:           mq.TaskPhase1,
+		Topic:              topic,
+		Style:              style,
+		ReferenceMaterials: referenceMaterials,
+	})
 
 	log.Printf("文章任务已创建（含参考文件）, taskId=%s, userId=%d, style=%s, files=%d",
 		taskID, user.ID, style, len(referenceMaterials))
@@ -274,7 +399,7 @@ func (s *ArticleService) ExecutePhase1Async(taskID, topic, style string, referen
 		taskID, topic, style, useOrchestrator, len(referenceMaterials))
 
 	// 更新状态和阶段
-	_ = s.store.UpdateStatus(taskID, model.StatusProcessing, nil)
+	s.updateStatus(taskID, model.StatusProcessing, nil)
 	_ = s.UpdatePhase(taskID, model.PhaseTitleGenerating)
 
 	// 检查是否有图片参考
@@ -324,7 +449,7 @@ func (s *ArticleService) ExecutePhase1Async(taskID, topic, style string, referen
 
 		// 更新状态为失败
 		errMsg := err.Error()
-		_ = s.store.UpdateStatus(taskID, model.StatusFailed, &errMsg)
+		s.updateStatus(taskID, model.StatusFailed, &errMsg)
 
 		// 推送错误消息
 		s.sseManager.Send(taskID, map[string]interface{}{
@@ -339,7 +464,7 @@ func (s *ArticleService) ExecutePhase1Async(taskID, topic, style string, referen
 	if err := s.SaveTitleOptions(taskID, state.TitleOptions); err != nil {
 		log.Printf("保存标题方案失败, taskId=%s, error=%v", taskID, err)
 		errMsg := "保存标题方案失败"
-		_ = s.store.UpdateStatus(taskID, model.StatusFailed, &errMsg)
+		s.updateStatus(taskID, model.StatusFailed, &errMsg)
 		return
 	}
 
@@ -424,7 +549,7 @@ func (s *ArticleService) ExecutePhase2Async(taskID string) {
 
 		// 更新状态为失败
 		errMsg := err.Error()
-		_ = s.store.UpdateStatus(taskID, model.StatusFailed, &errMsg)
+		s.updateStatus(taskID, model.StatusFailed, &errMsg)
 
 		// 推送错误消息
 		s.sseManager.Send(taskID, map[string]interface{}{
@@ -549,7 +674,7 @@ func (s *ArticleService) ExecutePhase3Async(taskID string, supplementInfo string
 
 		// 更新状态为失败
 		errMsg := err.Error()
-		_ = s.store.UpdateStatus(taskID, model.StatusFailed, &errMsg)
+		s.updateStatus(taskID, model.StatusFailed, &errMsg)
 
 		// 推送错误消息
 		s.sseManager.Send(taskID, map[string]interface{}{
@@ -577,12 +702,12 @@ func (s *ArticleService) ExecutePhase3Async(taskID string, supplementInfo string
 	if err := s.saveArticle(taskID, state, stats); err != nil {
 		log.Printf("保存文章失败, taskId=%s, error=%v", taskID, err)
 		errMsg := "保存文章失败"
-		_ = s.store.UpdateStatus(taskID, model.StatusFailed, &errMsg)
+		s.updateStatus(taskID, model.StatusFailed, &errMsg)
 		return
 	}
 
-	// 更新状态为已完成
-	_ = s.store.UpdateStatus(taskID, model.StatusCompleted, nil)
+	// 更新状态为已完成（发布 task.completed 事件）
+	s.updateStatus(taskID, model.StatusCompleted, nil)
 
 	// 清理检查点（任务已完成，不再需要）
 	if s.checkpointSvc != nil {
@@ -692,8 +817,12 @@ func (s *ArticleService) ConfirmTitle(taskID, mainTitle, subTitle string, userDe
 		return common.ErrOperation
 	}
 
-	// 异步执行阶段2：生成大纲
-	go s.ExecutePhase2Async(taskID)
+
+	// 异步执行阶段2：生成大纲（经 MQ 任务队列）
+	s.dispatchTask(&mq.TaskMessage{
+		TaskID:   taskID,
+		TaskType: mq.TaskPhase2,
+	})
 
 	return nil
 }
@@ -728,8 +857,12 @@ func (s *ArticleService) ConfirmOutline(taskID string, outline []model.OutlineSe
 		return common.ErrOperation
 	}
 
-	// 异步执行阶段3：生成正文+配图
-	go s.ExecutePhase3Async(taskID, "", nil)
+
+	// 异步执行阶段3：生成正文+配图（经 MQ 任务队列）
+	s.dispatchTask(&mq.TaskMessage{
+		TaskID:   taskID,
+		TaskType: mq.TaskPhase3,
+	})
 
 	return nil
 }
@@ -857,23 +990,48 @@ func (s *ArticleService) ResumeTask(taskID string, userID int64, isAdmin bool) e
 	log.Printf("ResumeTask: 开始恢复任务, taskId=%s, phase=%s, status=%s",
 		taskID, article.Phase, article.Status)
 
-	// 4. 根据阶段决定恢复策略
+	// 4. 获取恢复锁（防多实例/并发重复恢复同一任务；锁 TTL 兜底释放）
+	// Redis 异常时放行（宁可重复恢复，检查点幂等兜底），不阻塞用户手动恢复
+	if s.redisClient != nil {
+		lockKey := fmt.Sprintf("mq:resume:%s", taskID)
+		ok, lockErr := s.redisClient.SetNX(context.Background(), lockKey, 1, 10*time.Minute).Result()
+		if lockErr != nil {
+			log.Printf("ResumeTask: 恢复锁获取失败（Redis 异常，继续执行）, taskId=%s, err=%v", taskID, lockErr)
+		} else if !ok {
+			log.Printf("ResumeTask: 任务正在恢复中，跳过重复恢复, taskId=%s", taskID)
+			return common.ErrParams.WithMessage("任务正在恢复中，请稍后重试")
+		}
+	}
+
+	// 5. 根据阶段决定恢复策略（重新投递到 MQ 任务队列，不可用时降级直接执行）
 	switch article.Phase {
 	case model.PhaseTitleGenerating, model.PhaseTitleSelecting:
 		// 标题阶段失败 → 从头开始
-		_ = s.store.UpdateStatus(taskID, model.StatusProcessing, nil)
+		s.updateStatus(taskID, model.StatusProcessing, nil)
 		refMaterials, _ := s.loadReferenceMaterials(taskID)
-			go s.ExecutePhase1Async(taskID, article.Topic, article.Style, refMaterials)
+		s.dispatchTask(&mq.TaskMessage{
+			TaskID:             taskID,
+			TaskType:           mq.TaskPhase1,
+			Topic:              article.Topic,
+			Style:              article.Style,
+			ReferenceMaterials: refMaterials,
+		})
 
 	case model.PhaseOutlineGenerating, model.PhaseOutlineEditing:
 		// 标题已生成，大纲阶段 → 从 phase2 继续
-		_ = s.store.UpdateStatus(taskID, model.StatusProcessing, nil)
-		go s.ExecutePhase2Async(taskID)
+		s.updateStatus(taskID, model.StatusProcessing, nil)
+		s.dispatchTask(&mq.TaskMessage{
+			TaskID:   taskID,
+			TaskType: mq.TaskPhase2,
+		})
 
 	case model.PhaseContentGenerating:
 		// 正文阶段 → 从 phase3 继续（编排器内部检查章节检查点）
-		_ = s.store.UpdateStatus(taskID, model.StatusProcessing, nil)
-		go s.ExecutePhase3Async(taskID, "", nil)
+		s.updateStatus(taskID, model.StatusProcessing, nil)
+		s.dispatchTask(&mq.TaskMessage{
+			TaskID:   taskID,
+			TaskType: mq.TaskPhase3,
+		})
 
 	default:
 		return common.ErrParams.WithMessage("未知的任务阶段: " + article.Phase)
@@ -1011,50 +1169,67 @@ func (s *ArticleService) RegenerateChapter(taskID string, sectionIndex int, supp
 
 	s.recordConversationTurn(taskID, userID, "user", "[章节重生成] section="+strconv.Itoa(sectionIndex)+" "+supplementInfo)
 
-	state, err := s.rebuildArticleState(article)
-	if err != nil {
-		return common.ErrOperation.WithMessage("重建文章状态失败: " + err.Error())
-	}
-	state.UserID = userID
-
-	go func() {
-		ctx := context.Background()
-
-		// 注入记忆
-		if s.memorySvc != nil && s.cfg.Memory.Enabled {
-			memoryText := s.memorySvc.BuildInjectionText(
-				ctx, userID, taskID, "PHASE3_CONTENT",
-				true, true, true,
-				s.cfg.Memory.Injection.MaxEpisodic,
-				s.cfg.Memory.Injection.MaxConversation,
-			)
-			state.MemoryInjection = memoryText
-		}
-
-		result, err := s.orchestrator.RegenerateSingleChapter(ctx, state, sectionIndex, supplementInfo)
-		if err != nil {
-			log.Printf("RegenerateChapter: 失败, taskId=%s, section=%d, err=%v", taskID, sectionIndex, err)
-			s.sseManager.Send(taskID, map[string]interface{}{
-				"type":    common.SSEMsgRegenerationError,
-				"section": sectionIndex,
-				"message": err.Error(),
-			})
-			return
-		}
-
-		// 发送预览内容（不持久化，等待用户保存确认）
-		// result.Content 已由编排器完成占位符→图片替换，直接使用
-		newContent := sanitizeChapterContent(result.Content)
-		s.sseManager.Send(taskID, map[string]interface{}{
-			"type":      common.SSEMsgChapterRegenerated,
-			"section":   sectionIndex,
-			"content":   newContent,
-			"isPreview": true,
-		})
-		log.Printf("RegenerateChapter: 预览已发送, taskId=%s, section=%d", taskID, sectionIndex)
-	}()
+	// 异步重生成（经 MQ 任务队列，不可用时降级直接执行）
+	s.dispatchTask(&mq.TaskMessage{
+		TaskID:         taskID,
+		TaskType:       mq.TaskRegenChapter,
+		SectionIndex:   sectionIndex,
+		SupplementInfo: supplementInfo,
+	})
 
 	return nil
+}
+
+// regenerateChapterAsync [MQ] 章节重生成的异步执行体（消费者 handler 调用）
+// state 在异步侧从 DB 重建，支持跨进程/跨实例投递
+func (s *ArticleService) regenerateChapterAsync(taskID string, sectionIndex int, supplementInfo string) {
+	article, err := s.store.GetByTaskID(taskID)
+	if err != nil {
+		log.Printf("RegenerateChapter: 加载文章失败, taskId=%s, err=%v", taskID, err)
+		return
+	}
+
+	state, err := s.rebuildArticleState(article)
+	if err != nil {
+		log.Printf("RegenerateChapter: 重建文章状态失败, taskId=%s, err=%v", taskID, err)
+		return
+	}
+	state.UserID = article.UserID
+
+	ctx := context.Background()
+
+	// 注入记忆
+	if s.memorySvc != nil && s.cfg.Memory.Enabled {
+		memoryText := s.memorySvc.BuildInjectionText(
+			ctx, article.UserID, taskID, "PHASE3_CONTENT",
+			true, true, true,
+			s.cfg.Memory.Injection.MaxEpisodic,
+			s.cfg.Memory.Injection.MaxConversation,
+		)
+		state.MemoryInjection = memoryText
+	}
+
+	result, err := s.orchestrator.RegenerateSingleChapter(ctx, state, sectionIndex, supplementInfo)
+	if err != nil {
+		log.Printf("RegenerateChapter: 失败, taskId=%s, section=%d, err=%v", taskID, sectionIndex, err)
+		s.sseManager.Send(taskID, map[string]interface{}{
+			"type":    common.SSEMsgRegenerationError,
+			"section": sectionIndex,
+			"message": err.Error(),
+		})
+		return
+	}
+
+	// 发送预览内容（不持久化，等待用户保存确认）
+	// result.Content 已由编排器完成占位符→图片替换，直接使用
+	newContent := sanitizeChapterContent(result.Content)
+	s.sseManager.Send(taskID, map[string]interface{}{
+		"type":      common.SSEMsgChapterRegenerated,
+		"section":   sectionIndex,
+		"content":   newContent,
+		"isPreview": true,
+	})
+	log.Printf("RegenerateChapter: 预览已发送, taskId=%s, section=%d", taskID, sectionIndex)
 }
 
 // SaveChapterContent 保存用户确认的章节重生成内容
@@ -1168,8 +1343,13 @@ func (s *ArticleService) RegenerateFull(taskID string, supplementInfo string, us
 		Importance:  0.8,
 	}
 
-	// 重新执行 Phase 3（传入补充信息，不持久化到 UserDescription）
-	go s.ExecutePhase3Async(taskID, supplementInfo, episodeToArchive)
+	// 重新执行 Phase 3（传入补充信息，不持久化到 UserDescription；经 MQ 任务队列）
+	s.dispatchTask(&mq.TaskMessage{
+		TaskID:           taskID,
+		TaskType:         mq.TaskRegenFull,
+		SupplementInfo:   supplementInfo,
+		EpisodeToArchive: episodeToArchive,
+	})
 
 	log.Printf("RegenerateFull: 已触发, taskId=%s", taskID)
 	return nil

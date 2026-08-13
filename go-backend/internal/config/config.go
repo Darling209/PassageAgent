@@ -27,6 +27,7 @@ type Config struct {
 	Stripe     StripeConfig     `mapstructure:"stripe"`
 	WebSearch  WebSearchConfig  `mapstructure:"web_search"`
 	FileUpload FileUploadConfig `mapstructure:"file_upload"`
+	RabbitMQ   RabbitMQConfig   `mapstructure:"rabbitmq"`
 	Log        LogConfig        `mapstructure:"log"`
 }
 
@@ -214,6 +215,24 @@ type CleanupConfig struct {
 	IntervalHours int `mapstructure:"interval_hours"` // 清理间隔（小时），默认 6
 }
 
+// RabbitMQConfig RabbitMQ 配置（WSL Ubuntu 安装，Windows 经 localhost 访问；Docker 环境通过环境变量覆盖）
+type RabbitMQConfig struct {
+	Enabled              bool   `mapstructure:"enabled"`                // false 或连接失败时：任务队列降级为裸 goroutine，事件直接处理
+	Host                 string `mapstructure:"host"`
+	Port                 int    `mapstructure:"port"`
+	User                 string `mapstructure:"user"`
+	Password             string `mapstructure:"password"`
+	Vhost                string `mapstructure:"vhost"`
+	TaskExchange         string `mapstructure:"task_exchange"`
+	EventExchange        string `mapstructure:"event_exchange"`
+	TaskQueue            string `mapstructure:"task_queue"`
+	NotificationQueue    string `mapstructure:"notification_queue"`
+	DeadExchange         string `mapstructure:"dead_exchange"`
+	DeadQueue            string `mapstructure:"dead_queue"`
+	TaskWorkers          int    `mapstructure:"task_workers"`           // 并发任务数（背压点），默认 4
+	ReconnectIntervalSec int    `mapstructure:"reconnect_interval_sec"` // 断线重连间隔秒数，默认 3
+}
+
 // LogConfig 日志配置
 type LogConfig struct {
 	Level    string `mapstructure:"level"`
@@ -390,6 +409,32 @@ func applyEnvOverrides(cfg *Config) {
 	if val := getEnv("TENCENT_COS_BUCKET", ""); val != "" {
 		cfg.COS.Bucket = val
 	}
+
+	// RabbitMQ 配置
+	if val := getEnv("RABBITMQ_ENABLED", ""); val != "" {
+		cfg.RabbitMQ.Enabled = val == "true" || val == "1"
+	}
+	if val := getEnv("RABBITMQ_HOST", ""); val != "" {
+		cfg.RabbitMQ.Host = val
+	}
+	if val := getEnv("RABBITMQ_PORT", ""); val != "" {
+		fmt.Sscanf(val, "%d", &cfg.RabbitMQ.Port)
+	}
+	if val := getEnv("RABBITMQ_USER", ""); val != "" {
+		cfg.RabbitMQ.User = val
+	}
+	if val := getEnv("RABBITMQ_PASSWORD", ""); val != "" {
+		cfg.RabbitMQ.Password = val
+	}
+	if cfg.RabbitMQ.Vhost == "" {
+		cfg.RabbitMQ.Vhost = "/"
+	}
+	if cfg.RabbitMQ.TaskWorkers == 0 {
+		cfg.RabbitMQ.TaskWorkers = 4
+	}
+	if cfg.RabbitMQ.ReconnectIntervalSec == 0 {
+		cfg.RabbitMQ.ReconnectIntervalSec = 3
+	}
 }
 
 // getEnv 获取环境变量，如果不存在则返回默认值
@@ -414,4 +459,10 @@ func (c *DatabaseConfig) GetDSN() string {
 // GetRedisAddr 获取 Redis 地址
 func (c *RedisConfig) GetRedisAddr() string {
 	return fmt.Sprintf("%s:%d", c.Host, c.Port)
+}
+
+// GetAMQPURL 获取 RabbitMQ 连接串
+func (c *RabbitMQConfig) GetAMQPURL() string {
+	return fmt.Sprintf("amqp://%s:%s@%s:%d%s",
+		c.User, c.Password, c.Host, c.Port, c.Vhost)
 }

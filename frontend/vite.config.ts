@@ -19,6 +19,7 @@ export default defineConfig({
         target: 'http://localhost:8123',
         changeOrigin: true,
         secure: false,
+        ws: true, // 代理 WebSocket（站内通知 /api/ws/notify）
       },
     },
   },

@@ -52,13 +52,14 @@ import {
   CrownFilled,
   CalendarFilled,
   BellOutlined,
+  WarningFilled,
 } from '@ant-design/icons-vue'
 import { useNotificationStore } from '@/stores/notification.ts'
 
 const notificationStore = useNotificationStore()
 const router = useRouter()
 
-/** 按通知类型映射图标（完成绿勾 / 失败红叉 / 支付皇冠 / 签到日历） */
+/** 按通知类型映射图标（完成绿勾 / 失败红叉 / 支付皇冠 / 签到日历 / 配额告警） */
 function typeIcon(type?: string) {
   switch (type) {
     case 'task.completed':
@@ -69,6 +70,8 @@ function typeIcon(type?: string) {
       return CrownFilled
     case 'checkin.created':
       return CalendarFilled
+    case 'quota.exhausted':
+      return WarningFilled
     default:
       return BellOutlined
   }
@@ -162,6 +165,10 @@ function formatTime(t?: string) {
 
 .item-icon.checkin\.created {
   color: #1677ff;
+}
+
+.item-icon.quota\.exhausted {
+  color: #fa8c16;
 }
 
 .item-body {

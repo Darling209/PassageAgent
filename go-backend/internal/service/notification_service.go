@@ -177,6 +177,9 @@ func (s *NotificationService) buildNotification(ev *mq.EventMessage) (string, st
 		}
 		return "签到成功", "签到成功，创作配额 +1", nil, true
 
+	case mq.EventQuotaExhausted:
+		return "创作配额不足", "创作失败，配额已用完；签到或升级 VIP 可继续创作", nil, true
+
 	default:
 		return "", "", nil, false
 	}

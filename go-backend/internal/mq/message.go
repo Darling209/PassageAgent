@@ -21,6 +21,7 @@ const (
 	EventTaskFailed       = "task.failed"        // 文章生成失败
 	EventPaymentSucceeded = "payment.succeeded"  // 支付成功开通 VIP
 	EventCheckinCreated   = "checkin.created"    // 签到成功
+	EventQuotaExhausted   = "quota.exhausted"    // 配额耗尽创建失败
 )
 
 // TaskMessage 任务队列消息体

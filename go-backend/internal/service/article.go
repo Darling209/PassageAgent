@@ -197,6 +197,8 @@ func (s *ArticleService) Create(user *model.User, req *model.CreateArticleReques
 
 	// 检查并消耗配额（原子操作）
 	if err := s.quotaSvc.CheckAndConsumeQuota(user); err != nil {
+		// [MQ] 配额不足快速失败：无任务无阶段，单独发布事件让通知中心提醒（签到/VIP 补充配额）
+		s.publishEvent(mq.NewEventMessage(uuid.NewString(), mq.EventQuotaExhausted, user.ID))
 		return "", err
 	}
 
@@ -258,6 +260,8 @@ func (s *ArticleService) CreateWithFiles(
 
 	// 检查并消耗配额（仅文章生成消耗配额，文件上传不消耗）
 	if err := s.quotaSvc.CheckAndConsumeQuota(user); err != nil {
+		// [MQ] 配额不足快速失败：无任务无阶段，单独发布事件让通知中心提醒（签到/VIP 补充配额）
+		s.publishEvent(mq.NewEventMessage(uuid.NewString(), mq.EventQuotaExhausted, user.ID))
 		return "", err
 	}
 
